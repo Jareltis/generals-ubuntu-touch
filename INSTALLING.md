@@ -1,3 +1,6 @@
+> From the upstream project ([its README](docs/upstream/README.md)): installing its builds on PCs
+> (Windows, macOS, Linux). For the phone port see [ubuntu-touch/README.md](ubuntu-touch/README.md).
+
 # Installing and Playing
 
 These are experimental rolling builds of *Command & Conquer: Generals — Zero Hour* for Windows, macOS, and Linux.

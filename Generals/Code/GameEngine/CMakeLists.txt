@@ -615,7 +615,7 @@ set(GAMEENGINE_SRC
     Source/Common/System/SaveGame/GameState.cpp
     Source/Common/System/SaveGame/GameStateMap.cpp
 #    Source/Common/System/Snapshot.cpp
-    Source/Common/System/StackDump.cpp
+#    Source/Common/System/StackDump.cpp # Win32 only, appended below
 #    Source/Common/System/StreamingArchiveFile.cpp
 #    Source/Common/System/SubsystemInterface.cpp
 #    Source/Common/System/UnicodeString.cpp
@@ -1055,6 +1055,13 @@ set(GAMEENGINE_SRC
 )
 
 
+# TheSuperHackers @build ubuntu-touch 05/12/2026 StackDump uses DbgHelp, so it is Windows-only (as in Zero Hour).
+if(WIN32)
+    list(APPEND GAMEENGINE_SRC
+        Source/Common/System/StackDump.cpp
+    )
+endif()
+
 add_library(g_gameengine STATIC)
 
 target_sources(g_gameengine PRIVATE ${GAMEENGINE_SRC})
@@ -1066,6 +1073,14 @@ target_include_directories(g_gameengine PUBLIC
 target_include_directories(g_gameengine PRIVATE
     Include/Precompiled
 )
+
+# TheSuperHackers @build ubuntu-touch 05/12/2026 Force win32 compat shims to the front of the
+# include path on non-Windows hosts so the stub <dinput.h> wins over the dx8 SDK one (as in Zero Hour).
+if(NOT WIN32)
+    target_include_directories(g_gameengine BEFORE PRIVATE
+        ${CMAKE_SOURCE_DIR}/Core/Libraries/Source/WWVegas/compat/win32_shims
+    )
+endif()
 
 target_link_libraries(g_gameengine PRIVATE
     corei_gameengine_private

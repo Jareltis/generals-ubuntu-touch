@@ -77,6 +77,17 @@
 
 // PRIVATE FUNCTIONS //////////////////////////////////////////////////////////
 
+// The height a combo box gives its drop-down list is an estimate from the font height. The rows of a
+// list box are as tall as their text is drawn, and with fonts scaled up for a higher resolution that
+// can be more: when every entry is meant to show (no scroll bar), make room for all of them, or the
+// last one is cut off.
+static Int fitListHeightToEntries( const ComboBoxData *comboData, const ListboxData *listData, Int estimate )
+{
+	if( comboData && listData && comboData->entryCount <= comboData->maxDisplay && listData->totalHeight + 4 > estimate )
+		return listData->totalHeight + 4;
+	return estimate;
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // PUBLIC FUNCTIONS ///////////////////////////////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////
@@ -129,19 +140,11 @@ WindowMsgHandledType GadgetComboBoxInput( GameWindow *window, UnsignedInt msg,
 		}
 
 		// ------------------------------------------------------------------------
+		// TheSuperHackers @bugfix ubuntu-touch 06/12/2026 A closed combo box does nothing with the wheel:
+		// let it go on to the window behind, which may scroll (the open list is a window of its own).
 		case GWM_WHEEL_DOWN:
-		{
-
-			break;
-
-		}
-
-		// ------------------------------------------------------------------------
 		case GWM_WHEEL_UP:
-		{
-			break;
-
-		}
+			return MSG_IGNORED;
 
 		// ------------------------------------------------------------------------
 		case GWM_LEFT_UP:
@@ -200,6 +203,7 @@ WindowMsgHandledType GadgetComboBoxInput( GameWindow *window, UnsignedInt msg,
 						}
 
 						newSize.y = ((TheWindowManager->winFontHeight( listInstData->getFont() ) ) * multiplier) + multiplier * 2 + 4;
+						newSize.y = fitListHeightToEntries( comboData, listData, newSize.y );
 						window->winSetSize(winSize.x , winSize.y + newSize.y );
 						listBox->winSetPosition(0, winSize.y);
 
@@ -545,6 +549,7 @@ WindowMsgHandledType GadgetComboBoxSystem( GameWindow *window, UnsignedInt msg,
 						listData->slider->winHide(FALSE);
 				}
 				newSize.y = ((TheWindowManager->winFontHeight( listInstData->getFont() ) ) * multiplier) + multiplier * 2 + 4;
+				newSize.y = fitListHeightToEntries( comboData, listData, newSize.y );
 				listBox->winSetPosition(0, editBoxSize.y);
 				listBox->winSetSize(listX , newSize.y);
 			}
@@ -682,6 +687,7 @@ WindowMsgHandledType GadgetComboBoxSystem( GameWindow *window, UnsignedInt msg,
 						}
 
 						newSize.y = ((TheWindowManager->winFontHeight( listInstData->getFont() ) ) * multiplier) + multiplier * 2 + 4;
+						newSize.y = fitListHeightToEntries( comboData, listData, newSize.y );
 						window->winSetSize(winSize.x , winSize.y + newSize.y );
 						listBox->winSetPosition(0, winSize.y);
 

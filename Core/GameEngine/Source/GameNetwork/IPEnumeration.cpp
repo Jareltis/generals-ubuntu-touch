@@ -141,6 +141,34 @@ EnumeratedIP * IPEnumeration::getAddresses()
 	// on non-Windows, which omits VPN/tunnel adapters (Hamachi, ZeroTier, utun) that are needed
 	// to host or join an internet "LAN" or direct-connect game. Loopback is skipped so it is
 	// never offered as the local IP.
+	//
+	// TheSuperHackers @bugfix ubuntu-touch 05/12/2026 The LAN screens take the first address of this
+	// list as the local one, and the list is sorted by number. On a phone the lowest number is often
+	// not the Wi-Fi address (mobile data, a container bridge and USB tethering all have one), and the
+	// LAN lobby then announces itself where nobody listens. So the address of the interface that
+	// carries the default route goes to the front when that interface can broadcast, and without
+	// one the first interface that can.
+	char defaultRouteInterface[IF_NAMESIZE + 1] = "";
+	if (FILE *routes = fopen("/proc/net/route", "r"))
+	{
+		char line[256];
+		unsigned long bestMetric = ~0ul;
+		while (fgets(line, sizeof(line), routes) != nullptr)
+		{
+			char name[IF_NAMESIZE + 1];
+			unsigned long destination = 1, gateway = 0, flags = 0, references = 0, use = 0, metric = 0;
+			if (sscanf(line, "%16s %lx %lx %lx %lu %lu %lu", name, &destination, &gateway, &flags, &references, &use, &metric) == 7
+				&& destination == 0 && (flags & 0x1) != 0 && metric < bestMetric)	// 0x1: the route is up
+			{
+				bestMetric = metric;
+				snprintf(defaultRouteInterface, sizeof(defaultRouteInterface), "%s", name);
+			}
+		}
+		fclose(routes);
+	}
+	UnsignedInt preferredIP = 0;		// on the default-route interface
+	UnsignedInt firstBroadcastIP = 0;	// on the first interface that can broadcast
+
 	struct ifaddrs *ifaddrList = nullptr;
 	if (getifaddrs(&ifaddrList) == 0)
 	{
@@ -156,13 +184,53 @@ EnumeratedIP * IPEnumeration::getAddresses()
 			}
 			const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
 			const UnsignedInt addr = ntohl(sin->sin_addr.s_addr);
-			addNewIP(
-				(UnsignedByte)(addr >> 24),
-				(UnsignedByte)(addr >> 16),
-				(UnsignedByte)(addr >> 8),
-				(UnsignedByte)(addr));
+			const UnsignedByte a = (UnsignedByte)(addr >> 24);
+			const UnsignedByte b = (UnsignedByte)(addr >> 16);
+			const UnsignedByte c = (UnsignedByte)(addr >> 8);
+			const UnsignedByte d = (UnsignedByte)(addr);
+			addNewIP(a, b, c, d);
+
+			const Bool canBroadcast = (ifa->ifa_flags & IFF_BROADCAST) != 0 && (ifa->ifa_flags & (IFF_NOARP | IFF_POINTOPOINT)) == 0;
+			if (canBroadcast)
+			{
+				if (firstBroadcastIP == 0)
+				{
+					firstBroadcastIP = AssembleIp(a, b, c, d);
+				}
+				if (preferredIP == 0 && defaultRouteInterface[0] != '\0' && ifa->ifa_name != nullptr
+					&& strcmp(ifa->ifa_name, defaultRouteInterface) == 0)
+				{
+					preferredIP = AssembleIp(a, b, c, d);
+				}
+			}
 		}
 		freeifaddrs(ifaddrList);
+	}
+
+	if (preferredIP == 0)
+	{
+		preferredIP = firstBroadcastIP;
+	}
+	if (preferredIP != 0 && m_IPlist != nullptr && m_IPlist->getIP() != preferredIP)
+	{
+		for (EnumeratedIP *previous = m_IPlist; previous->getNext() != nullptr; previous = previous->getNext())
+		{
+			EnumeratedIP *candidate = previous->getNext();
+			if (candidate->getIP() == preferredIP)
+			{
+				previous->setNext(candidate->getNext());
+				candidate->setNext(m_IPlist);
+				m_IPlist = candidate;
+				break;
+			}
+		}
+	}
+
+	// No network at all (Wi-Fi off): offer the loopback address rather than nothing. The LAN screens
+	// take it for granted that there is an address, and with this one they open and simply find nobody.
+	if (m_IPlist == nullptr)
+	{
+		addNewIP(127, 0, 0, 1);
 	}
 #endif
 

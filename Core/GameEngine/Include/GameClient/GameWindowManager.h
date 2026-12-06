@@ -252,6 +252,9 @@ public:
 	virtual Int winSetFocus( GameWindow *window );  ///< set this window as has focus
 	virtual void winSetGrabWindow( GameWindow *window );  ///< set the grab window
 	virtual GameWindow *winGetGrabWindow();  ///< who is currently 'held' by mouse
+	// TheSuperHackers @feature ubuntu-touch 06/12/2026 For the touch layer and menus that scroll.
+	GameWindow *winGetLoneWindow() const { return m_loneWindow; }  ///< the open drop-down list, if any
+	GameWindow *winGetModalWindow() const { return m_modalHead ? m_modalHead->window : nullptr; }  ///< top of the modal stack
 	virtual void winSetLoneWindow( GameWindow *window );  ///< set the open window
 
 	// Finds the top-level window at the mouse position that matches the required and forbidden status masks.
@@ -352,6 +355,7 @@ protected:
 	ModalWindow *m_modalHead;			// top of windows in the modal stack
 	GameWindow *m_grabWindow;			// window that grabbed the last down event
 	GameWindow *m_loneWindow;			// Set if we just opened a Lone Window
+	GameWindow *m_drawLastWindow;	// while repainting: the list of the open drop-down, drawn after everything else
 	GameWindowList m_tabList;			// we have to register a tab list to make a tab list.
 	const Image *m_cursorBitmap;
 	UnsignedInt m_captureFlags;

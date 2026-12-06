@@ -45,7 +45,6 @@
 // GLOBALS ////////////////////////////////////////////////////////////////////////////////////////
 GameStateMap *TheGameStateMap = nullptr;
 
-
 // METHODS ////////////////////////////////////////////////////////////////////////////////////////
 
 // ------------------------------------------------------------------------------------------------
@@ -131,7 +130,12 @@ static void embedPristineMap( AsciiString map, Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 static void embedInUseMap( AsciiString map, Xfer *xfer )
 {
+#ifdef _WIN32
 	FILE *fp = fopen( map.str(), "rb" );
+#else
+	const std::string normalizedPath = NormalizeWin32PathForHost( map.str() );
+	FILE *fp = fopen( normalizedPath.c_str(), "rb" );
+#endif
 
 	// sanity
 	if( fp == nullptr )
@@ -191,7 +195,12 @@ static void extractAndSaveMap( AsciiString mapToSave, Xfer *xfer )
 	UnsignedInt dataSize;
 
 	// open handle to output file
+#ifdef _WIN32
 	FILE *fp = fopen( mapToSave.str(), "w+b" );
+#else
+	const std::string normalizedPath = NormalizeWin32PathForHost( mapToSave.str() );
+	FILE *fp = fopen( normalizedPath.c_str(), "w+b" );
+#endif
 	if( fp == nullptr )
 	{
 
@@ -239,6 +248,32 @@ static void extractAndSaveMap( AsciiString mapToSave, Xfer *xfer )
 }
 
 // ------------------------------------------------------------------------------------------------
+// TheSuperHackers @bugfix bobtista 20/10/2026 Clear the loading save flag on every exit from a load,
+// including a throw, so that a failed save load does not leave the quit menu disabled.
+class LoadingSaveScope
+{
+public:
+	LoadingSaveScope( Bool loading ) : m_loading( loading )
+	{
+		if( m_loading )
+		{
+			TheGameLogic->setLoadingSave( TRUE );
+		}
+	}
+
+	~LoadingSaveScope()
+	{
+		if( m_loading )
+		{
+			TheGameLogic->setLoadingSave( FALSE );
+		}
+	}
+
+private:
+	Bool m_loading;
+};
+
+// ------------------------------------------------------------------------------------------------
 /** Xfer method
 	* Version Info:
 	* 1: Initial version
@@ -248,10 +283,7 @@ static void extractAndSaveMap( AsciiString mapToSave, Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 void GameStateMap::xfer( Xfer *xfer )
 {
-	if( xfer->getXferMode() == XFER_LOAD )
-	{
-		TheGameLogic->setLoadingSave( TRUE );
-	}
+	LoadingSaveScope loadingSaveScope( xfer->getXferMode() == XFER_LOAD );
 
 	// version
 	const XferVersion currentVersion = 2;
@@ -336,6 +368,10 @@ void GameStateMap::xfer( Xfer *xfer )
 		{
 			DEBUG_CRASH(("GameState::xfer - The map filename read from the file '%s' is not in the SAVE directory, but should be",
 												 saveGameInfo->saveGameMapName.str()) );
+#ifndef _WIN32
+			std::fprintf( stderr, "[ggc] save load: map '%s' (stored as '%s') is not inside the save directory '%s'\n",
+				saveGameInfo->saveGameMapName.str(), tmp.str(), TheGameState->getSaveDirectory().str() );
+#endif
 			throw SC_INVALID_DATA;
 		}
 
@@ -444,7 +480,6 @@ void GameStateMap::xfer( Xfer *xfer )
 	if( xfer->getXferMode() == XFER_LOAD )
 	{
 		TheGameLogic->startNewGame( TRUE );
-		TheGameLogic->setLoadingSave( FALSE );
 	}
 
 }

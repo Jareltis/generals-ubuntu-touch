@@ -39,6 +39,7 @@
 #include "WW3D2/rendobj.h"
 #include "WW3D2/pointgr.h"
 #include "WW3D2/seglinerenderer.h"
+#include "linegrp.h"
 
 class ParticleEmitterClass;
 template<class T> struct ParticlePropertyStruct;
@@ -112,7 +113,7 @@ class ParticleBufferClass : public RenderObjClass
 		virtual void Scale(float scale) override;
 
 		// The particle buffer never receives a Set_Transform/Position call,
-		// evem though its bounding volume changes. Since bounding volume
+		// even though its bounding volume changes. Since bounding volume
 		// invalidations ordinarily occur when these functions are called,
 		// the cached bounding volumes will not be invalidated unless we do
 		// it elsewhere (such as here). We also need to call the particle
@@ -187,10 +188,10 @@ class ParticleBufferClass : public RenderObjClass
 		float						Get_Start_Opacity () const	{ return AlphaKeyFrameValues[0]; }
 		Vector3					Get_End_Color () const			{ return (NumColorKeyFrames > 1) ? ColorKeyFrameValues[NumColorKeyFrames - 1] : ColorKeyFrameValues[0]; }
 		float						Get_End_Opacity () const		{ return (NumAlphaKeyFrames > 1) ? AlphaKeyFrameValues[NumAlphaKeyFrames - 1] : AlphaKeyFrameValues[0]; }
-		TextureClass *			Get_Texture () const			{ return PointGroup->Get_Texture (); }
-		void						Set_Texture (TextureClass *tex)  { PointGroup->Set_Texture(tex); }
+		TextureClass *			Get_Texture () const;
+		void						Set_Texture (TextureClass *tex);
 		float						Get_Fade_Time () const			{ return (NumColorKeyFrames > 1) ? (((float)ColorKeyFrameTimes[1]) / 1000.0f) : 0.0f; }
-		ShaderClass				Get_Shader () const				{ return PointGroup->Get_Shader (); }
+		ShaderClass				Get_Shader () const;
 
 		//
 		// Line rendering properties.  These functions will always return
@@ -239,6 +240,9 @@ class ParticleBufferClass : public RenderObjClass
 		// render the particle system as a line
 		void						Render_Line(RenderInfoClass & rinfo);
 
+		// render the particle system as a line group
+		void						Render_Line_Group(RenderInfoClass & rinfo);
+
 		// Update the kinematic particle state. This includes getting new
 		// particles from the new particle queue, updating velocity/position
 		// for any existing particles, killing old ones, and updating
@@ -251,6 +255,10 @@ class ParticleBufferClass : public RenderObjClass
 
 		// Update the bounding box. (Updates the particle state if it needs to).
 		void Update_Bounding_Box();
+
+		// Helper function for Render_Particles and Render_LineGroup
+		void Generate_APT(ShareBufferClass <unsigned int> **apt,unsigned int &active_point_count);
+		void Combine_Color_And_Alpha();
 
 		// Get new particles from the emitter and write them into the circular
 		// particle buffer, possibly overwriting older particles. Perform
@@ -338,6 +346,8 @@ class ParticleBufferClass : public RenderObjClass
 		float *			BlurTimeKeyFrameValues;
 		float *			BlurTimeKeyFrameDeltas;
 
+		Vector4			DefaultTailDiffuse;	// For line group mode, when all the tails are the same color
+
 		// These tables are indexed by the array position in the particle buffer.
 		// The table size is either the smallest power of two equal or larger
 		// than the buffer size, or MAX_RANDOM_ENTRIES (defined in the .cpp
@@ -375,6 +385,9 @@ class ParticleBufferClass : public RenderObjClass
 		// This object implements line rendering
 		SegLineRendererClass	* LineRenderer;
 
+		// This object implements line group rendering
+		LineGroupClass * LineGroup;
+
 		// These are shared with the point group. The position, color and alpha
 		// arrays serve double duty: they are used to store and update particle
 		// state and also to pass point information to the point group. The
@@ -386,9 +399,12 @@ class ParticleBufferClass : public RenderObjClass
 		ShareBufferClass<float> *		Alpha;
 		ShareBufferClass<float> *		Size;
 		ShareBufferClass<uint8> *		Frame;
+		ShareBufferClass<float> *		UCoord;			// Only used for line groups, uses Frame keyframes
 		ShareBufferClass<Vector3> *	TailPosition;	// Only used for line groups
+		ShareBufferClass<Vector4> *	TailDiffuse;	// Only used for line groups
 		ShareBufferClass<uint8> *		Orientation;
 		ShareBufferClass<unsigned int> *	APT;
+		ShareBufferClass<unsigned char> * GroupID;	// Only used for lines
 
 		// Do we keep two ping-pong position buffers (for collision and possibly other effects
 		// which need the previous frames position as well as this frames)
@@ -429,6 +445,17 @@ class ParticleBufferClass : public RenderObjClass
 		// particle buffer can have. We can change these from being global to
 		// being per-buffer later if we wish. Default is NO_MAX_SCREEN_SIZE.
 		static float						LODMaxScreenSizes[17];
+
+		enum TailDiffuseTypeEnum {
+			BLACK,
+			WHITE,
+			SAME_AS_HEAD,
+			SAME_AS_HEAD_ALPHA_ZERO
+		};
+
+		// Determine based on shader and texture
+		// what the tail color should be
+		TailDiffuseTypeEnum Determine_Tail_Diffuse();
 
 		unsigned char						CurrentGroupID;
 };

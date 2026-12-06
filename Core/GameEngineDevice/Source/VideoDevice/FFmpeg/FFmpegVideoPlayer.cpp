@@ -53,6 +53,8 @@ extern "C" {
 
 #include <chrono>
 
+#include "WW3D2/GgcStartupTrace.h"
+
 //----------------------------------------------------------------------------
 //         Externals
 //----------------------------------------------------------------------------
@@ -96,6 +98,29 @@ extern "C" {
 //         Private Functions
 //----------------------------------------------------------------------------
 
+namespace
+{
+	// TheSuperHackers @bugfix ubuntu-touch 06/12/2026 Movie timing runs on the monotonic clock: the
+	// wall clock can jump (time synchronization), and a movie would then freeze or race.
+	UnsignedInt64 MovieNowMs()
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	// Before its clock starts, a movie waits until its first picture has been drawn and the game has
+	// then gone through this many frames, the last of them at a normal pace. With a render thread a
+	// frame is drawn while the game prepares the next one, so the cost of drawing the first picture
+	// (the driver finishing its shaders) shows up two frames after it was handed over.
+	const Int kMovieSettleChecks = 3;
+	const UnsignedInt64 kMovieSmoothFrameMs = 100;
+	// ... but not longer than this, for a game that never runs at a normal pace (software rendering)
+	const Int kMovieMaxWaitChecks = 12;
+	const UnsignedInt64 kMovieMaxWaitMs = 5000;
+
+	// A clock check this long after the previous one means the game stood still in between.
+	const UnsignedInt64 kMovieStallMs = 200;
+	const UnsignedInt64 kMovieNormalFrameMs = 34;
+}
 
 
 //----------------------------------------------------------------------------
@@ -221,6 +246,7 @@ VideoStreamInterface*	FFmpegVideoPlayer::open( AsciiString movieTitle )
 	VideoStreamInterface*	stream = nullptr;
 
 	const Video* pVideo = getVideo(movieTitle);
+	GgcStartupTrace::Log("movie: open %s", movieTitle.str());
 	if (pVideo) {
 		DEBUG_LOG(("FFmpegVideoPlayer::createStream() - About to open bink file"));
 
@@ -310,18 +336,42 @@ FFmpegVideoStream::FFmpegVideoStream(FFmpegFile* file)
 
 	// TheSuperHackers @bugfix bobtista 01/07/2026 Apply speech volume to movie audio; the Bink port left this unset so videos ignored the volume sliders.
 	audioStream->setVolume(TheAudio->getVolume(AudioAffect_Speech));
+
+	// TheSuperHackers @bugfix ubuntu-touch 06/12/2026 The decoded sound waits for the first picture,
+	// see isFrameReady.
+	audioStream->setHold(true);
 #endif
 
 	// Decode until we have our first video frame
 	while (m_good && m_gotFrame == false)
 		m_good = m_ffmpegFile->decodePacket();
 
- #ifdef RTS_USE_OPENAL
-	// Start audio playback
+	m_openedMs = MovieNowMs();
+	m_startTime = m_openedMs;
+	m_lastCheckMs = m_openedMs;
+	GgcStartupTrace::Log("movie: first frame decoded (%dx%d, %d frames, %.1f ms per frame)",
+		m_ffmpegFile->getWidth(), m_ffmpegFile->getHeight(), m_ffmpegFile->getNumFrames(), (double)m_ffmpegFile->getFrameTime());
+}
+
+//============================================================================
+// FFmpegVideoStream::startClock
+//============================================================================
+
+void FFmpegVideoStream::startClock(UnsignedInt64 now)
+{
+	m_clockStarted = TRUE;
+
+	// The picture on the screen is the one before the current frame: it is the one at "now".
+	const Int shown = (frameIndex() > 0) ? frameIndex() - 1 : 0;
+	m_startTime = now - (UnsignedInt64)(m_ffmpegFile->getFrameTime() * shown);
+
+#ifdef RTS_USE_OPENAL
+	OpenALAudioStream* audioStream = (OpenALAudioStream*)TheAudio->getHandleForBink();
+	audioStream->setHold(false);
 	audioStream->play();
 #endif
-
-	m_startTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	GgcStartupTrace::Log("movie: clock and sound start %u ms after the movie was opened",
+		(unsigned)(now - m_openedMs));
 }
 
 //============================================================================
@@ -418,8 +468,50 @@ void FFmpegVideoStream::update()
 
 Bool FFmpegVideoStream::isFrameReady()
 {
-	uint64_t time = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-	bool ready = (time - m_startTime) >= m_ffmpegFile->getFrameTime() * frameIndex();
+	const UnsignedInt64 time = MovieNowMs();
+	const UnsignedInt64 sinceLastCheck = time - m_lastCheckMs;
+	m_lastCheckMs = time;
+
+	if (!m_clockStarted)
+	{
+		// TheSuperHackers @bugfix ubuntu-touch 06/12/2026 The first picture goes into the video buffer
+		// at once, but the clock and the sound wait until it has been drawn and the game runs at a
+		// normal pace. Started together with the stream, the sound ran while the first frames of the
+		// game were still being prepared (on a phone they take seconds): the start of the EA logo
+		// speech played over the launch screen, then silence, then the rest of it with the picture.
+		if (!m_firstFrameTaken)
+		{
+			m_firstFrameTaken = TRUE;
+			return TRUE;
+		}
+		++m_waitChecks;
+		const bool settled = m_waitChecks >= kMovieSettleChecks && sinceLastCheck <= kMovieSmoothFrameMs;
+		const bool waitedEnough = m_waitChecks >= kMovieMaxWaitChecks || time - m_openedMs >= kMovieMaxWaitMs;
+		if (!settled && !waitedEnough)
+		{
+			return FALSE;
+		}
+		startClock(time);
+	}
+	else if (sinceLastCheck > kMovieStallMs)
+	{
+		// TheSuperHackers @bugfix ubuntu-touch 06/12/2026 The game stood still for a moment, and the
+		// sound stopped when its decoded part ran out: the picture waits too, instead of racing
+		// through the frames it missed and leaving the sound behind.
+		m_startTime += sinceLastCheck - kMovieNormalFrameMs;
+		GgcStartupTrace::Log("movie: the game stood still for %u ms at frame %d, the movie waited",
+			(unsigned)sinceLastCheck, frameIndex());
+	}
+
+	const bool ready = (time - m_startTime) >= m_ffmpegFile->getFrameTime() * frameIndex();
+	if (ready && GgcStartupTrace::Enabled())
+	{
+		const double lateMs = (double)(time - m_startTime) - m_ffmpegFile->getFrameTime() * frameIndex();
+		if (frameIndex() < 4 || lateMs > 150.0)
+		{
+			GgcStartupTrace::Log("movie: frame %d shown %.0f ms late", frameIndex(), lateMs);
+		}
+	}
 	return ready;
 
 	//return !BinkWait( m_handle );
@@ -557,8 +649,9 @@ void FFmpegVideoStream::frameGoto( Int index )
 	m_good = true;
 	m_gotFrame = false;
 	frameNext();
-	uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-	m_startTime = now - (uint64_t)(m_ffmpegFile->getFrameTime() * frameIndex());
+	const UnsignedInt64 now = MovieNowMs();
+	m_startTime = now - (UnsignedInt64)(m_ffmpegFile->getFrameTime() * frameIndex());
+	m_lastCheckMs = now;
 }
 
 //============================================================================

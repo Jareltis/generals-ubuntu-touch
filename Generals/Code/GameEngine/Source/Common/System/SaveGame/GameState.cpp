@@ -53,6 +53,10 @@
 #include "GameClient/ParticleSys.h"
 #include "GameClient/TerrainVisual.h"
 #include "GameLogic/GameLogic.h"
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <time.h>
+#endif
 #include "GameLogic/GhostObject.h"
 #include "GameLogic/PartitionManager.h"
 #include "GameLogic/ScriptEngine.h"
@@ -72,6 +76,36 @@ static const Int MAX_SAVE_FILE_NUMBER  =  99999999;
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 #define GAME_STATE_BLOCK_STRING "CHUNK_GameState"  // block of save game data with game info data
 #define CAMPAIGN_BLOCK_STRING "CHUNK_Campaign"		 // block of game data that has campaign info
+
+#ifndef _WIN32
+static Bool isInvalidSaveDate( const SaveDate &date )
+{
+	return date.year == 0 || date.month == 0 || date.day == 0;
+}
+
+static void useFileModifiedTimeForSaveDate( AsciiString filename, SaveDate *date )
+{
+	if( date == nullptr || isInvalidSaveDate( *date ) == FALSE )
+		return;
+
+	struct stat st;
+	if( stat( filename.str(), &st ) != 0 )
+		return;
+
+	struct tm local_tm;
+	if( localtime_r( &st.st_mtime, &local_tm ) == nullptr )
+		return;
+
+	date->year = local_tm.tm_year + 1900;
+	date->month = local_tm.tm_mon + 1;
+	date->dayOfWeek = local_tm.tm_wday;
+	date->day = local_tm.tm_mday;
+	date->hour = local_tm.tm_hour;
+	date->minute = local_tm.tm_min;
+	date->second = local_tm.tm_sec;
+	date->milliseconds = 0;
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
@@ -807,7 +841,11 @@ void GameState::loadQueuedSaveGame()
 AsciiString GameState::getSaveDirectory() const
 {
 	AsciiString tmp = TheGlobalData->getPath_UserData();
+#ifdef _WIN32
 	tmp.concat("Save\\");
+#else
+	tmp.concat("Save/");
+#endif
 	return tmp;
 }
 
@@ -840,6 +878,13 @@ Bool GameState::isInSaveDirectory(const AsciiString& path) const
 AsciiString GameState::getMapLeafName(const AsciiString& in) const
 {
 	const char* p = getLastPathSeparator(in.str());
+#ifndef _WIN32
+	const char* fwd = strrchr(in.str(), '/');
+	if (fwd && (!p || fwd > p))
+	{
+		p = fwd;
+	}
+#endif
 	if (p)
 	{
 		//
@@ -931,6 +976,16 @@ AsciiString GameState::realMapPathToPortableMapPath(const AsciiString& in) const
 		// uncaught exceptions crash us. better to just use a bad path.
 		prefix = in;
 	}
+	// TheSuperHackers @bugfix bobtista 09/06/2026 Normalize separators to '\\' (the retail
+	// portable-path format). On macOS getMapLeafAndDirName returns '/'-separated names while
+	// PORTABLE_MAPS uses '\\', producing a mixed path like "maps\\alpine assault/..." that the
+	// game-options encoder (which walks the path on '\\') truncated to just "maps" - so the
+	// joiner could not resolve the host's map and the cross-platform map-name CRCs mismatched.
+	{
+		std::string normalized(prefix.str());
+		std::replace(normalized.begin(), normalized.end(), '/', '\\');
+		prefix.set(normalized.c_str());
+	}
 	prefix.toLower();
 	return prefix;
 }
@@ -938,31 +993,53 @@ AsciiString GameState::realMapPathToPortableMapPath(const AsciiString& in) const
 // ------------------------------------------------------------------------------------------------
 AsciiString GameState::portableMapPathToRealMapPath(const AsciiString& in) const
 {
+	// TheSuperHackers @bugfix bobtista 11/07/2026 Normalize the portable input
+	// to the portable '\\' separator form before parsing. Saves written before
+	// the 09/06/2026 portable-path normalization carry '/' or mixed separators;
+	// on Windows the '\\'-only separator scan then mis-splits a mixed name
+	// ("maps\\dir/leaf.map" keeps its "maps\\" prefix and double-prefixes the
+	// real path to "maps\\maps\\..."), and an all-'/' name fails the portable
+	// prefix match outright on both platforms.
+	AsciiString portableIn = in;
+	{
+		std::string normalized(portableIn.str());
+		std::replace(normalized.begin(), normalized.end(), '/', '\\');
+		portableIn.set(normalized.c_str());
+	}
+
 	AsciiString prefix;
 	// The directory where the real map path should be contained in.
 	AsciiString containingBasePath;
-	if (in.startsWithNoCase(PORTABLE_SAVE))
+	if (portableIn.startsWithNoCase(PORTABLE_SAVE))
 	{
 		// the save dir ends with "\\"
 		prefix = getSaveDirectory();
 		containingBasePath = prefix;
-		prefix.concat(getMapLeafName(in));
+		prefix.concat(getMapLeafName(portableIn));
 	}
-	else if (in.startsWithNoCase(PORTABLE_MAPS))
+	else if (portableIn.startsWithNoCase(PORTABLE_MAPS))
 	{
 		// the map dir DOES NOT end with "\\", must add it
 		prefix = TheMapCache->getMapDir();
+#ifdef _WIN32
 		prefix.concat("\\");
+#else
+		prefix.concat("/");
+#endif
 		containingBasePath = prefix;
-		prefix.concat(getMapLeafAndDirName(in));
+		prefix.concat(getMapLeafAndDirName(portableIn));
 	}
-	else if (in.startsWithNoCase(PORTABLE_USER_MAPS))
+	else if (portableIn.startsWithNoCase(PORTABLE_USER_MAPS))
 	{
 		// the map dir DOES NOT end with "\\", must add it
 		prefix = TheMapCache->getUserMapDir();
+#ifdef _WIN32
 		prefix.concat("\\");
+#else
+		prefix.concat("/");
+#endif
 		containingBasePath = prefix;
-		prefix.concat(getMapLeafAndDirName(in));
+		prefix.concat(getMapLeafAndDirName(portableIn));
 	}
 	else
 	{
@@ -971,13 +1048,39 @@ AsciiString GameState::portableMapPathToRealMapPath(const AsciiString& in) const
 		return AsciiString::TheEmptyString;
 	}
 
+#ifndef _WIN32
+	{
+		std::string normalized(prefix.str());
+		std::replace(normalized.begin(), normalized.end(), '\\', '/');
+		prefix.set(normalized.c_str());
+	}
+#endif
+
 	if (!FileSystem::isPathInDirectory(prefix, containingBasePath))
 	{
 		DEBUG_LOG(("Normalized file path for '%s' was outside the expected base path of '%s'.", prefix.str(), containingBasePath.str()));
 		return AsciiString::TheEmptyString;
 	}
 
+#if defined(_WIN32) || defined(__APPLE__)
 	prefix.toLower();
+#else
+	// TheSuperHackers @bugfix ubuntu-touch 05/12/2026 On a case-sensitive file system the on-disk base
+	// directory must keep its case: a lower-cased ".../command and conquer generals data/save/x.map"
+	// names a directory that does not exist, and the case-sensitive isInSaveDirectory() check then
+	// rejected every save ("Error loading game"). Only the portable part is canonically lower case.
+	if (!portableIn.startsWithNoCase(PORTABLE_MAPS) && prefix.startsWith(containingBasePath))
+	{
+		AsciiString relative(prefix.str() + containingBasePath.getLength());
+		relative.toLower();
+		prefix = containingBasePath;
+		prefix.concat(relative);
+	}
+	else
+	{
+		prefix.toLower();
+	}
+#endif
 	return prefix;
 }
 
@@ -1135,6 +1238,9 @@ static void addGameToAvailableList( AsciiString filename, void *userData )
 	// get header info from this listbox
 	SaveGameInfo saveGameInfo;
 	TheGameState->getSaveGameInfoFromFile( filename, &saveGameInfo );
+#ifndef _WIN32
+	useFileModifiedTimeForSaveDate( filename, &saveGameInfo.date );
+#endif
 
 	// allocate new info
 	AvailableGameInfo *newInfo = new AvailableGameInfo;
@@ -1260,7 +1366,7 @@ void GameState::populateSaveGameListbox( GameWindow *listbox, SaveLoadLayoutType
 
 			displayLabel = TheGameText->fetch( saveGameInfo->mapLabel, &exists );
 			if( exists == FALSE )
-				displayLabel.format( L"%S", saveGameInfo->mapLabel.str() );
+				displayLabel.translate( saveGameInfo->mapLabel );
 
 		}
 

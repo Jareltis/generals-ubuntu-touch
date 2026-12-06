@@ -24,12 +24,16 @@
  *                                                                                             *
  *                     $Archive:: /VSS_Sync/ww3d2/scene.cpp                                   $*
  *                                                                                             *
- *                       Author:: Greg_h                                                       *
+ *                   Org Author:: Greg_h                                                       *
  *                                                                                             *
- *                     $Modtime:: 8/29/01 7:29p                                               $*
+ *                       Author : Kenny Mitchell                                               *
  *                                                                                             *
- *                    $Revision:: 22                                                          $*
+ *                     $Modtime:: 07/01/02 12:55p                                              $*
  *                                                                                             *
+ *                    $Revision:: 24                                                          $*
+ *                                                                                             *
+ * 06/27/02 KM Shader system light environment updates                                       *
+ * 07/01/02 KM Coltype enum change to avoid MAX conflicts									   *
  *---------------------------------------------------------------------------------------------*
  * Functions:                                                                                  *
  *   SceneClass::SceneClass -- constructor                                                     *
@@ -45,24 +49,27 @@
  *   SimpleSceneClass::~SimpleSceneClass -- destructor                                         *
  *   SimpleSceneClass::Add_Render_Object -- add a render object to the scene                   *
  *   SimpleSceneClass::Remove_Render_Object -- remove a render object from this scene          *
- *   SimpleSceneClass::Visiblity_Check -- set the visibility status of the render objects      *
+ *   SimpleSceneClass::Visibility_Check -- set the visibility status of the render objects     *
  *   SimpleSceneClass::Render -- internal scene rendering function                             *
  *   SimpleSceneClass::Render -- Render this scene                                             *
  *   SimpleSceneClass::Create_Iterator -- create an iterator for this scene                    *
- *   SimpleSceneClass::Destroy_Iterator -- destroy an iterater of this scene                   *
+ *   SimpleSceneClass::Destroy_Iterator -- destroy an iterator of this scene                   *
  *   SimpleSceneClass::Compute_Point_Visibility -- returns visibility of a point               *
  *   SimpleSceneClass::Remove_All_Render_Objects -- Removes all render objects from the scene  *
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 
+#include <stdlib.h>
 #include "scene.h"
+#include "GgcRuntimeFlags.h"
 #include "WWMath/plane.h"
 #include "camera.h"
+#include "lightenvironment.h"
 #include "ww3d.h"
 #include "Renderer.h"
 #include "rinfo.h"
 #include "dx8renderer.h"
-#include "dx8wrapper.h"
+#include "Renderer.h"
 #include "sortingrenderer.h"
 #include "coltest.h"
 
@@ -191,7 +198,10 @@ void SceneClass::Remove_Render_Object(RenderObjClass * obj)
  *=============================================================================================*/
 void SceneClass::Render(RenderInfoClass & rinfo)
 {
-	DX8Wrapper::Set_Fog(FogEnabled, FogColor, FogStart, FogEnd);
+	// Any stuff that needs to get done before anything else
+	Pre_Render_Processing(rinfo);
+
+	Renderer::Set_Fog(FogEnabled, FogColor, FogStart, FogEnd);
 
 	if (Get_Extra_Pass_Polygon_Mode()==EXTRA_PASS_DISABLE) {
 		Customized_Render(rinfo);
@@ -199,26 +209,31 @@ void SceneClass::Render(RenderInfoClass & rinfo)
 	else {
 		bool old_enable=WW3D::Is_Texturing_Enabled();
 
-		DX8Wrapper::Set_DX8_Render_State (D3DRS_ZBIAS, 0);
+		// TheSuperHackers @refactor bobtista 21/04/2026 Route fill mode +
+		// Z-bias through Renderer:: so bgfx sees the state.
+		Renderer::Set_Z_Bias(0);
 		Customized_Render(rinfo);
 		switch (Get_Extra_Pass_Polygon_Mode()) {
 		case EXTRA_PASS_LINE:
 			WW3D::Enable_Texturing(false);
-			DX8Wrapper::Set_DX8_Render_State(D3DRS_FILLMODE,D3DFILL_WIREFRAME);
-			DX8Wrapper::Set_DX8_Render_State (D3DRS_ZBIAS, 7);
+			Renderer::Set_Fill_Mode(RB_FILL_WIREFRAME);
+			Renderer::Set_Z_Bias(7);
 			Customized_Render(rinfo);
 			break;
 		case EXTRA_PASS_CLEAR_LINE:
 			Renderer::Clear(true, false, Vector3(0.0f,0.0f,0.0f));	// Clear color but not z
 			WW3D::Enable_Texturing(false);
-			DX8Wrapper::Set_DX8_Render_State(D3DRS_FILLMODE,D3DFILL_WIREFRAME);
-			DX8Wrapper::Set_DX8_Render_State (D3DRS_ZBIAS, 7);
+			Renderer::Set_Fill_Mode(RB_FILL_WIREFRAME);
+			Renderer::Set_Z_Bias(7);
 			Customized_Render(rinfo);
 			break;
 		}
 
 		WW3D::Enable_Texturing(old_enable);
 	}
+
+	// Any stuff that needs to get done after anything else
+	Post_Render_Processing(rinfo);
 }
 
 
@@ -329,7 +344,7 @@ void SimpleSceneClass::Register(RenderObjClass * obj,RegType for_what)
 			UpdateList.Add(obj);
 			break;
 		case LIGHT:
-			LightList.Add(obj);
+			LightList.Add_Tail(obj);
 			break;
 		case RELEASE:
 			ReleaseList.Add(obj);
@@ -355,7 +370,7 @@ void SimpleSceneClass::Unregister(RenderObjClass * obj,RegType for_what)
 
 
 /***********************************************************************************************
- * SimpleSceneClass::Visiblity_Check -- set the visibility status of the render objects        *
+ * SimpleSceneClass::Visibility_Check -- set the visibility status of the render objects       *
  *                                                                                             *
  * INPUT:                                                                                      *
  *                                                                                             *
@@ -384,7 +399,7 @@ void SimpleSceneClass::Visibility_Check(CameraClass * camera)
 		}
 
 		// Prepare visible objects for LOD:
-		if (robj->Is_Really_Visible()) {
+		if(robj->Is_Really_Visible() && !robj->Is_Ignoring_LOD_Cost()) {
 			robj->Prepare_LOD(*camera);
 		}
 	}
@@ -444,7 +459,8 @@ float SimpleSceneClass::Compute_Point_Visibility
  * WARNINGS:                                                                                   *
  *                                                                                             *
  * HISTORY:                                                                                    *
- *   12/10/98   GTH : Created.                                                                 *
+ *   12/10/98  GTH : Created.                                                                 *
+ *   06/27/02	KM Shader system light environment updates                                       *
  *=============================================================================================*/
 void SimpleSceneClass::Customized_Render(RenderInfoClass & rinfo)
 {
@@ -470,22 +486,49 @@ void SimpleSceneClass::Customized_Render(RenderInfoClass & rinfo)
 	// derived classes should use light environment
 	WWASSERT(rinfo.light_environment==nullptr);
 	// Turn off lights in case we have none
-	DX8Wrapper::Set_Light(0,nullptr);
-	DX8Wrapper::Set_Light(1,nullptr);
-	DX8Wrapper::Set_Light(2,nullptr);
-	DX8Wrapper::Set_Light(3,nullptr);
+	Renderer::Clear_Light(0);
+	Renderer::Clear_Light(1);
+	Renderer::Clear_Light(2);
+	Renderer::Clear_Light(3);
+
+// (gth) WWShade only works with light environments.  We need to upgrade LightEnvironment to
+// support real point lights, etc.  It will likely just evolve into "the n most important" lights
+// rather than optimizing lights into directional lights...
+#if 0
 	int count=0;
 	for (it.First(&LightList); !it.Is_Done(); it.Next())
 	{
 		if (count<4)
 		{
-			DX8Wrapper::Set_Light(count,*(LightClass*)it.Peek_Obj());
+			Renderer::Set_Light(count,*(LightClass*)it.Peek_Obj());
 		} else
 		{
 			// Simple scene only supports 4 global lights
 			WWDEBUG_SAY(("Light %d ignored",count));
 		}
 		count++;
+	}
+#endif
+
+	// adding light environment for new shader system
+	if (!rinfo.light_environment)
+	{
+		static LightEnvironmentClass lenv;
+
+		lenv.Reset(Vector3(0,0,0),AmbientLight);
+
+		for (it.First(&LightList); !it.Is_Done(); it.Next())
+		{
+			lenv.Add_Light(*(LightClass*)it.Peek_Obj());
+		}
+		lenv.Pre_Render_Update(rinfo.Camera.Get_Transform());
+
+		rinfo.light_environment=&lenv;
+	}
+
+	static const bool s_probeNoSceneObjectRender = GgcFlags::Enabled(GgcFlag_ProbeNoSceneObjectRender);
+	if (s_probeNoSceneObjectRender) {
+		return;
 	}
 
 	// loop through all render objects in the list:
@@ -495,8 +538,14 @@ void SimpleSceneClass::Customized_Render(RenderInfoClass & rinfo)
 		RenderObjClass * robj = it.Peek_Obj();
 
 		if (robj->Is_Really_Visible()) {
-
-			robj->Render(rinfo);
+			if (robj->Get_Render_Hook()) {
+				if (robj->Get_Render_Hook()->Pre_Render(robj, rinfo)) {
+					robj->Render(rinfo);
+				}
+				robj->Get_Render_Hook()->Post_Render(robj, rinfo);
+			} else {
+				robj->Render(rinfo);
+			}
 		}
 	}
 }
@@ -542,7 +591,7 @@ SceneIterator * SimpleSceneClass::Create_Iterator(bool onlyvisible)
 
 
 /***********************************************************************************************
- * SimpleSceneClass::Destroy_Iterator -- destroy an iterater of this scene                     *
+ * SimpleSceneClass::Destroy_Iterator -- destroy an iterator of this scene                     *
  *                                                                                             *
  * INPUT:                                                                                      *
  *                                                                                             *

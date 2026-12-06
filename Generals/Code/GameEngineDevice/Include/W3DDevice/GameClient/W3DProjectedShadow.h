@@ -34,6 +34,7 @@
 #pragma once
 
 #include "GameClient/Shadow.h"
+#include "WW3D2/lightenvironment.h"
 
 class W3DShadowTexture;	//forward reference
 class W3DShadowTextureManager;	//forward reference
@@ -110,7 +111,7 @@ class W3DProjectedShadow	: public Shadow
 		~W3DProjectedShadow();
 		void setRenderObject( RenderObjClass	*robj) {m_robj=robj;}
 		void setObjPosHistory(const Vector3 &pos)	{m_lastObjPosition=pos;}	///<position of object when projection matrix was updated.
-		void setTexture(Int lightIndex,W3DShadowTexture *texture)	{m_shadowTexture[lightIndex]=texture;}	///<textur with light's shadow
+		void setTexture(Int lightIndex,W3DShadowTexture *texture)	{m_shadowTexture[lightIndex]=texture;}	///<texture with light's shadow
 		void update();	///<updates the texture and/or projection parameters when the object or light moves.
 		void init();		///<allocates local member variables used for projection
 		void updateTexture(Vector3 &lightPos);	///<updates the shadow texture image using render object and given light position.

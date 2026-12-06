@@ -192,8 +192,8 @@ Int UDP::Bind(UnsignedInt IP,UnsignedShort Port)
     closesocket(fd);
     fd=0;
     //CERR("Bind failure (" << status << ") IP " << IP << " PORT " << Port )
-    closesocket(fd);
-    fd=0;
+    // TheSuperHackers @bugfix ubuntu-touch 05/12/2026 The socket was closed a second time here after
+    // fd had been set to 0, which on a POSIX system closes the process's standard input.
     return(status);
   }
 

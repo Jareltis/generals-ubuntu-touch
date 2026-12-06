@@ -299,6 +299,15 @@ public:
 	void refreshCursorCapture(); ///< refresh the mouse capture
 	Bool isCursorCaptured(); ///< true if the mouse is captured in the game window
 
+	// TheSuperHackers @feature ubuntu-touch 05/12/2026 True when the cursor is driven by a touchscreen
+	// (taps and drags turned into mouse input): there is no hover and no free right button, so a
+	// few places give a tap another meaning than a click.
+	virtual Bool isTouchDriven() const { return FALSE; }
+	// TheSuperHackers @feature ubuntu-touch 06/12/2026 No tooltip until the next button press: after a
+	// touch gesture that only scrolled, the cursor rests where the fingers left the screen, and a
+	// tooltip for whatever is there would only be in the way.
+	void holdTooltipUntilPress() { m_tooltipHeld = TRUE; m_displayTooltip = FALSE; }
+
 	// access methods for the mouse data
 	const MouseIO *getMouseStatus() { return &m_currMouse; }							///< get current mouse status
 
@@ -402,6 +411,7 @@ protected:
 	DisplayString *m_tooltipDisplayString; ///< tooltipDisplayString
 	Bool m_displayTooltip;  /**< when the mouse has been still long enough this will be
 													set to TRUE indicating it's Ok to fire off a tooltip */
+	Bool m_tooltipHeld;     ///< no tooltip until the next button press, see holdTooltipUntilPress
 	Bool m_isTooltipEmpty;
 
 	enum { NUM_MOUSE_EVENTS = 256 };

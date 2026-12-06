@@ -171,7 +171,10 @@ void initSubsystem(
 
 //-------------------------------------------------------------------------------------------------
 extern HINSTANCE ApplicationHInstance;  ///< our application instance
+// TheSuperHackers @build ubuntu-touch 05/12/2026 CComModule is ATL; only on Win (as in Zero Hour).
+#ifdef _WIN32
 extern CComModule _Module;
+#endif
 
 //-------------------------------------------------------------------------------------------------
 static void updateTGAtoDDS();
@@ -252,7 +255,9 @@ GameEngine::GameEngine()
 	m_quitting = FALSE;
 	m_isActive = FALSE;
 
+#ifdef _WIN32
 	_Module.Init(nullptr, ApplicationHInstance, nullptr);
+#endif
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -294,7 +299,9 @@ GameEngine::~GameEngine()
 
 	Drawable::killStaticImages();
 
+#ifdef _WIN32
 	_Module.Term();
+#endif
 
 #ifdef PERF_TIMERS
 	PerfGather::termPerfDump();
@@ -397,6 +404,14 @@ void GameEngine::init()
 		// If we're in Debug, load the Debug settings as well.
 		ini.loadFileDirectory( "Data\\INI\\GameDataDebug", INI_LOAD_OVERWRITE, nullptr );
 	#endif
+
+		// TheSuperHackers @feature ubuntu-touch 05/12/2026 Optional bgfx render settings (ported from
+		// Zero Hour). Client render only, so excluded from the INI CRC.
+		if (TheFileSystem->doesFileExist("Data\\INI\\Bgfx.ini"))
+		{
+			ini.load("Data\\INI\\Bgfx.ini", INI_LOAD_OVERWRITE, nullptr);
+			DEBUG_LOG(("GameEngine::init() - loaded Data\\INI\\Bgfx.ini"));
+		}
 
 		// special-case: parse command-line parameters after loading global data
 		CommandLine::parseCommandLineForEngineInit();

@@ -36,20 +36,27 @@
 
 // SYSTEM INCLUDES ////////////////////////////////////////////////////////////
 #include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <map>
+#include <utility>
+#include <vector>
 
 // USER INCLUDES //////////////////////////////////////////////////////////////
 #include "WWLib/always.h"
+#include "GgcRuntimeFlags.h"
 #include "GameClient/View.h"
 #include "WW3D2/camera.h"
 #include "WW3D2/light.h"
-#include "WW3D2/dx8wrapper.h"
 #include "WW3D2/Renderer.h"
+#include "WW3D2/Renderer.h"
+#include "WW3D2/renderbufferclasses.h"
 #include "WW3D2/hlod.h"
 #include "WW3D2/mesh.h"
 #include "WW3D2/meshmdl.h"
 #include "Lib/BaseType.h"
 #include "W3DDevice/GameClient/HeightMap.h"
-#include "d3dx8math.h"
 #include "Common/GlobalData.h"
 #include "Common/DrawModule.h"
 #include "W3DDevice/GameClient/W3DVolumetricShadow.h"
@@ -58,6 +65,11 @@
 #include "GameLogic/TerrainLogic.h"
 #include "WW3D2/dx8caps.h"
 #include "GameClient/Drawable.h"
+#include "Common/ThingTemplate.h"
+#ifdef USE_WWSHADE
+#include "wwshade/shdmesh.h"
+#include "wwshade/shdsubmesh.h"
+#endif
 
 
 // Global Variables and Functions /////////////////////////////////////////////
@@ -86,11 +98,121 @@ const Real cosAngleToCare = cos ((0.2 * PI) / 180.0);	//1.5 degree difference
 //#define SV_DEBUG
 //#define SV_DEBUG_BOUNDS
 
+static bool ShadowPathDiagEnabled()
+{
+	return GgcFlags::Enabled(GgcFlag_ShadowPathDiag);
+}
+
+static const char *DrawableTemplateName(const Drawable *draw)
+{
+	return draw != nullptr && draw->getTemplate() != nullptr
+		? draw->getTemplate()->getName().str()
+		: "(null-drawable)";
+}
+
+static void LogVolumetricShadowPath(const char *event,
+	RenderObjClass *robj,
+	Drawable *draw,
+	const Shadow::ShadowTypeInfo *shadowInfo,
+	int renderedCount,
+	const char *reason)
+{
+	if (!ShadowPathDiagEnabled())
+		return;
+
+	if (FILE *diag = std::fopen("ggc_shadow_path_diag.txt", "a"))
+	{
+		std::fprintf(diag,
+			"%s volume requestedMask=0x%x robj=%s drawable=%u template=%s rendered=%d useVolumes=%d hasStencil=%d shadowSize=(%.3f,%.3f) reason=%s\n",
+			event,
+			shadowInfo != nullptr ? static_cast<unsigned>(shadowInfo->m_type) : 0,
+			robj != nullptr && robj->Get_Name() != nullptr ? robj->Get_Name() : "(null-robj)",
+			draw != nullptr ? static_cast<unsigned>(draw->getID()) : 0,
+			DrawableTemplateName(draw),
+			renderedCount,
+			TheGlobalData != nullptr && TheGlobalData->m_useShadowVolumes ? 1 : 0,
+			Renderer::Is_Initialized() && Renderer::Has_Stencil() ? 1 : 0,
+			shadowInfo != nullptr ? shadowInfo->m_sizeX : 0.0f,
+			shadowInfo != nullptr ? shadowInfo->m_sizeY : 0.0f,
+			reason != nullptr ? reason : "");
+		std::fclose(diag);
+	}
+}
+
+static bool ShouldSkipBgfxStaticVolumeShadow(const Drawable *draw)
+{
+	if (!Renderer::Is_Initialized())
+		return false;
+
+#if !defined(GGC_BGFX_RENDERER_METAL)
+	if (!GgcFlags::Enabled(GgcFlag_BgfxSkipStaticVolumeShadows))
+		return false;
+#endif
+
+	const ThingTemplate *tmplate = draw != nullptr ? draw->getTemplate() : nullptr;
+	if (tmplate == nullptr)
+	{
+#if defined(GGC_BGFX_RENDERER_METAL)
+		// TheSuperHackers @bugfix bobtista 14/06/2026 Metal lacks hardware depth clamp
+		// for the legacy open stencil volumes. Render objects without a template cannot
+		// be classified as mobile units, and static/effect volumes are the cases that
+		// produce giant bgfx/Metal stencil fans in combat saves.
+		return true;
+#else
+		return false;
+#endif
+	}
+
+#if defined(GGC_BGFX_RENDERER_METAL)
+	const bool isKnownVolumeCaster =
+		tmplate->isKindOf(KINDOF_AIRCRAFT)
+		|| tmplate->isKindOf(KINDOF_DRONE)
+		|| tmplate->isKindOf(KINDOF_VEHICLE)
+		|| tmplate->isKindOf(KINDOF_BOAT)
+		|| tmplate->isKindOf(KINDOF_STRUCTURE);
+
+	return !isKnownVolumeCaster;
+#else
+	return !tmplate->isKindOf(KINDOF_VEHICLE)
+		&& !tmplate->isKindOf(KINDOF_AIRCRAFT)
+		&& !tmplate->isKindOf(KINDOF_BOAT);
+#endif
+}
+
+static bool BgfxUseShadowVolumeZFail()
+{
+	if (!Renderer::Is_Initialized() || !Renderer::Needs_Closed_Shadow_Volumes())
+		return false;
+
+	const char *algo = GgcFlags::StringValue(GgcFlag_BgfxStencilAlgo);
+	return algo == nullptr
+		|| std::strcmp(algo, "zfail") == 0
+		|| std::strcmp(algo, "zfail-swap") == 0;
+}
+
+static bool BgfxSwapShadowVolumeZFailOps()
+{
+	const char *algo = GgcFlags::StringValue(GgcFlag_BgfxStencilAlgo);
+	return algo != nullptr
+		&& (std::strcmp(algo, "zfail-swap") == 0
+			|| std::strcmp(algo, "zpass-swap") == 0);
+}
+
+static bool BgfxFlipShadowVolumeCapWinding()
+{
+	return GgcFlags::Enabled(GgcFlag_BgfxFlipCapWinding);
+}
+
+static bool BgfxUseSaturatedShadowVolumeIncrement()
+{
+	return GgcFlags::Enabled(GgcFlag_BgfxStencilIncrSat);
+}
+
 struct SHADOW_STATIC_VOLUME_VERTEX	//vertex structure passed to D3D
 {
 		float x,y,z;
 };
-#define SHADOW_STATIC_VOLUME_FVF	D3DFVF_XYZ
+#define SHADOW_STATIC_VOLUME_FVF	RENDER_VERTEX_FORMAT_XYZ
 
 #ifdef SV_DEBUG	//in debug mode, dynamic shadows are rendered with random diffuse color
 	struct SHADOW_DYNAMIC_VOLUME_VERTEX	//vertex structure passed to D3D
@@ -98,20 +220,50 @@ struct SHADOW_STATIC_VOLUME_VERTEX	//vertex structure passed to D3D
 			float x,y,z;
 			DWORD diffuse;
 	};
-	#define SHADOW_DYNAMIC_VOLUME_FVF	D3DFVF_XYZ|D3DFVF_DIFFUSE
+	#define SHADOW_DYNAMIC_VOLUME_FVF	RENDER_VERTEX_FORMAT_XYZD
 #else
 	typedef struct SHADOW_STATIC_VOLUME_VERTEX	SHADOW_DYNAMIC_VOLUME_VERTEX;
-	#define SHADOW_DYNAMIC_VOLUME_FVF	D3DFVF_XYZ
+	#define SHADOW_DYNAMIC_VOLUME_FVF	RENDER_VERTEX_FORMAT_XYZ
 #endif
 
-LPDIRECT3DVERTEXBUFFER8 shadowVertexBufferD3D=nullptr;		///<D3D vertex buffer
-LPDIRECT3DINDEXBUFFER8	shadowIndexBufferD3D=nullptr;	///<D3D index buffer
+// TheSuperHackers @refactor bobtista 15/04/2026 Wrap the dynamic shadow volume buffers in
+// W3D classes so Renderer:: draws route through the bgfx capture hooks. Forward declaration.
+static int EarClip2D(const float * xy, int N, short * out_indices);
+
+RenderVertexBufferClass * shadowVertexBuffer = nullptr;
+RenderIndexBufferClass  * shadowIndexBuffer  = nullptr;
 int nShadowVertsInBuf=0;	//model vetices in vertex buffer
 int nShadowStartBatchVertex=0;
 int nShadowIndicesInBuf=0;	//model vetices in vertex buffer
 int nShadowStartBatchIndex=0;
 int SHADOW_VERTEX_SIZE=4096;
 int SHADOW_INDEX_SIZE=8192;
+// TheSuperHackers @tweak bobtista 05/06/2026 Larger per-frame shadow-volume ring-buffer
+// capacities for the bgfx / closed-volume path (65535 is the u16 index ceiling).
+int SHADOW_VOLUME_BGFX_VERTEX_CAPACITY=32768;
+int SHADOW_VOLUME_BGFX_INDEX_CAPACITY=65535;
+
+static int ShadowDynamicVertexCapacity()
+{
+#if defined(GGC_RENDER_BACKEND_BGFX)
+	return SHADOW_VOLUME_BGFX_VERTEX_CAPACITY;
+#else
+	if (Renderer::Is_Initialized() && Renderer::Needs_Closed_Shadow_Volumes())
+		return SHADOW_VOLUME_BGFX_VERTEX_CAPACITY;
+	return SHADOW_VERTEX_SIZE;
+#endif
+}
+
+static int ShadowDynamicIndexCapacity()
+{
+#if defined(GGC_RENDER_BACKEND_BGFX)
+	return SHADOW_VOLUME_BGFX_INDEX_CAPACITY;
+#else
+	if (Renderer::Is_Initialized() && Renderer::Needs_Closed_Shadow_Volumes())
+		return SHADOW_VOLUME_BGFX_INDEX_CAPACITY;
+	return SHADOW_INDEX_SIZE;
+#endif
+}
 
 //Rough bounding box around visible portion of the terrain
 //useful for quick culling
@@ -122,7 +274,7 @@ static Real beX;
 static Real beY;
 static Real beZ;
 
-static LPDIRECT3DVERTEXBUFFER8 lastActiveVertexBuffer=nullptr;
+static RenderVertexBufferClass *lastActiveVertexBuffer=nullptr;
 
 /** A simple structure to hold random geometry (vertices, polygons, etc.).  We'll use this
 * to store shadow volumes. */
@@ -170,14 +322,14 @@ struct Geometry
 	Int GetNumActiveVertex ()	{ return m_numActiveVertex;}
 	Int SetNumActivePolygon (Int numPolygons) { return m_numActivePolygon=numPolygons;}
 	Int SetNumActiveVertex (Int numVertices)	{ return m_numActiveVertex=numVertices;}
-	UnsignedShort *GetPolygonIndex (long dwPolyId, short *psIndexList, int dwNSize) const
+	UnsignedShort *GetPolygonIndex (long dwPolyId, short *psIndexList) const
 	{
 		*psIndexList++ = m_indices[dwPolyId*3];
 		*psIndexList++ = m_indices[dwPolyId*3+1];
 		*psIndexList++ = m_indices[dwPolyId*3+2];
 		return &m_indices[dwPolyId];
 	}
-	Int SetPolygonIndex (long dwPolyId, short *psIndexList, int dwNSize)
+	Int SetPolygonIndex (long dwPolyId, short *psIndexList)
 	{
 		m_indices[dwPolyId*3]=psIndexList[0];
 		m_indices[dwPolyId*3+1]=psIndexList[1];
@@ -188,7 +340,7 @@ struct Geometry
 	{
 		return &m_verts[dwVertId];
 	}
-	Vector3 *SetVertex (int dwVertId, Vector3 *pvVertex)
+	const Vector3 *SetVertex (int dwVertId, const Vector3 *pvVertex)
 	{
 		m_verts[dwVertId]=*pvVertex;
 		return 	pvVertex;
@@ -268,32 +420,16 @@ class W3DShadowGeometryMesh
 
 public:
 	W3DShadowGeometryMesh();
+#ifdef DO_TERRAIN_SHADOW_VOLUMES
+	virtual
+#endif
 	~W3DShadowGeometryMesh();
 
 	/// @todo: Cache/Store face normals someplace so they are not recomputed when lights move.
-	Vector3 *GetPolygonNormal (long dwPolyNormId, Vector3 *pvNorm)
+	const Vector3& GetPolygonNormal(long dwPolyNormId) const
 	{
-		if (m_polygonNormals)
-			return &(*pvNorm=m_polygonNormals[dwPolyNormId]);
-		short indexList[3];
-		Vector3 vertexList[3];
-		//get vertex indices for this polygon
-		GetPolygonIndex(dwPolyNormId,indexList,3);
-		//get the vertices
-		GetVertex(indexList[0],&vertexList[0]);
-		GetVertex(indexList[1],&vertexList[1]);
-		GetVertex(indexList[2],&vertexList[2]);
-
-		//compute triangle normal by crossing 2 edges
-		Vector3 edge1=vertexList[1]-vertexList[0];
-		Vector3 edge2=vertexList[1]-vertexList[2];
-#ifdef ALLOW_TEMPORARIES
-		*pvNorm=Vector3::Cross_Product(edge2,edge1);
-		pvNorm->Normalize();
-#else
-		Vector3::Normalized_Cross_Product(edge2,edge1, pvNorm);
-#endif
-		return pvNorm;
+		WWASSERT(m_polygonNormals);
+		return m_polygonNormals[dwPolyNormId];
 	}
 	int GetNumPolygon () const {return m_numPolygons;}
 	/// given loaded geometry this builds the polygon neighbor information
@@ -306,31 +442,63 @@ public:
 			Vector3 *tempVec = NEW Vector3[m_numPolygons];
 			for (int i=0; i<m_numPolygons; i++)
 			{
-				GetPolygonNormal(i,&tempVec[i]);
+				buildPolygonNormal(i,&tempVec[i]);
 			}
 			m_polygonNormals = tempVec;
 		}
 	}
 protected:
+	Vector3 *buildPolygonNormal (long dwPolyNormId, Vector3 *pvNorm) const
+	{
+		if (m_polygonNormals)
+			return &(*pvNorm=m_polygonNormals[dwPolyNormId]);
+		short indexList[3];
+//		Vector3 vertexList[3];
+		//get vertex indices for this polygon
+		GetPolygonIndex(dwPolyNormId,indexList);
+		//get the vertices
+//		GetVertex(indexList[0],&vertexList[0]);
+//		GetVertex(indexList[1],&vertexList[1]);
+//		GetVertex(indexList[2],&vertexList[2]);
+		const Vector3& v0=GetVertex(indexList[0]);
+		const Vector3& v1=GetVertex(indexList[1]);
+		const Vector3& v2=GetVertex(indexList[2]);
+
+		//compute triangle normal by crossing 2 edges
+		Vector3 edge1=v1-v0;
+		Vector3 edge2=v1-v2;
+#ifdef ALLOW_TEMPORARIES
+		*pvNorm=Vector3::Cross_Product(edge2,edge1);
+		pvNorm->Normalize();
+#else
+		Vector3::Normalized_Cross_Product(edge2,edge1, pvNorm);
+#endif
+		return pvNorm;
+	}
+
 	/// creating and deleting storage for the polygon neighbors
 	Bool allocateNeighbors( Int numPolys );
 	void deleteNeighbors();
 
 	// geometry shadow data access
 	PolyNeighbor *GetPolyNeighbor( Int polyIndex );
-	int GetNumVertex ()	{	return m_numVerts;}
+	int GetNumVertex ()	const {	return m_numVerts;}
 	///Get indices to the 3 vertices of this face.
-	virtual int GetPolygonIndex (long dwPolyId, short *psIndexList, int dwNSize) const
+#ifdef DO_TERRAIN_SHADOW_VOLUMES
+	virtual
+#endif
+	void GetPolygonIndex (long dwPolyId, short *psIndexList) const
 	{	const TriIndex *polyi=&m_polygons[dwPolyId];
 		*psIndexList++ = m_parentVerts[polyi->I];
 		*psIndexList++ = m_parentVerts[polyi->J];
 		*psIndexList++ = m_parentVerts[polyi->K];
-		return 3;
 	}
-	virtual Vector3 *GetVertex (int dwVertId, Vector3 *pvVertex)
+#ifdef DO_TERRAIN_SHADOW_VOLUMES
+	virtual
+#endif
+	const Vector3& GetVertex (int dwVertId) const
 	{
-		*pvVertex=m_verts[dwVertId];
-		return 	pvVertex;
+		return m_verts[dwVertId];
 	}
 
 	MeshClass *m_mesh;	///< W3D mesh for this geometry
@@ -356,7 +524,7 @@ class W3DShadowGeometryHeightmapMesh : public W3DShadowGeometryMesh
 {
 
 public:
-	virtual int GetPolygonIndex (long dwPolyId, short *psIndexList, int dwNSize) const;
+	virtual int GetPolygonIndex (long dwPolyId, short *psIndexList) const;
 	virtual Vector3 *GetVertex (int dwVertId, Vector3 *pvVertex);
 	W3DShadowGeometryHeightmapMesh() : m_patchOriginX(0),m_patchOriginY(0) { }
 	void setPatchOrigin(Int x, Int y) {m_patchOriginX=x; m_patchOriginY=y;}
@@ -372,7 +540,7 @@ public:
 		Int m_patchOriginY;		///<location of patch within parent heightmap
 };
 
-int W3DShadowGeometryHeightmapMesh::GetPolygonIndex (long dwPolyId, short *psIndexList, int dwNSize) const
+int W3DShadowGeometryHeightmapMesh::GetPolygonIndex (long dwPolyId, short *psIndexList) const
 {
 	//Find top left vertex of cell containing polygon
 	WorldHeightMap *map=nullptr;
@@ -453,9 +621,9 @@ Bool isPatchShadowed(W3DShadowGeometryHeightmapMesh	*hm_mesh)
 		map=TheTerrainRenderObject->getMap();
 
 	if (!map)
-		return nullptr;
+		return FALSE;
 
-	hm_mesh->GetPolygonNormal( 0, &normal );
+	hm_mesh->buildPolygonNormal( 0, &normal );
 
 	// get the vertex indices at this polygon
 	hm_mesh->GetPolygonIndex( 0, poly, 3 );
@@ -482,7 +650,7 @@ Bool isPatchShadowed(W3DShadowGeometryHeightmapMesh	*hm_mesh)
 
 	for (Int i=1; i<hm_mesh->GetNumPolygon(); i++)
 	{
-		hm_mesh->GetPolygonNormal( i, &normal );
+		hm_mesh->buildPolygonNormal( i, &normal );
 
 		// get the vertex indices at this polygon
 		hm_mesh->GetPolygonIndex( i, poly, 3 );
@@ -543,7 +711,7 @@ void W3DVolumetricShadowManager::loadTerrainShadows()
 			if(isPatchShadowed(hm_mesh))
 			{
 				//some polygons in this patch cast shadows, need to generate a mesh
-				hm_mesh->buildPolygonNeighbors();
+//				hm_mesh->buildPolygonNeighbors();
 				numTerrainMeshes++;
 			}
 		}
@@ -625,8 +793,14 @@ Int W3DShadowGeometry::initFromHLOD(RenderObjClass *robj)
 			geomMesh->m_mesh = (MeshClass *)hlod->Peek_Lod_Model(top,i);
 			geomMesh->m_meshRobjIndex=i;
 
+//			if (!geomMesh->m_mesh->Peek_Model()->Get_Flag(MeshGeometryClass::CAST_SHADOW))
+//				continue; // CNC3 (gth) Only cast shadows from meshes with the shadow flag ENABLED!
+
 			if ((geomMesh->m_mesh->Is_Alpha() || geomMesh->m_mesh->Is_Translucent()) && !geomMesh->m_mesh->Peek_Model()->Get_Flag(MeshGeometryClass::CAST_SHADOW))
 				continue; //transparent meshes that don't have forced shadows will not cast volumetric shadows
+			// CNC3 (gth) skin meshes should never cast a volumetric shadow
+			if (geomMesh->m_mesh->Peek_Model()->Get_Flag(MeshGeometryClass::SKIN))
+				continue;
 
 			MeshModelClass *mm = geomMesh->m_mesh->Peek_Model();
 			geomMesh->m_numVerts=mm->Get_Vertex_Count();
@@ -667,11 +841,88 @@ Int W3DShadowGeometry::initFromHLOD(RenderObjClass *robj)
 			geomMesh->m_parentGeometry = this;
 
 			// build our neighboring polygon information
-			geomMesh->buildPolygonNeighbors();
+//			geomMesh->buildPolygonNeighbors();
 
 			geomMesh++;
 			m_meshCount++;
 		}
+
+
+#ifdef USE_WWSHADE //(cnc3)(gth) Support for ShaderMeshes!
+// I'm coding this as a completely independent block rather than re-factoring the code above
+// because it will probably save us pain in future merges.
+		if (hlod->Peek_Lod_Model(top,i) && hlod->Peek_Lod_Model(top,i)->Class_ID() == RenderObjClass::CLASSID_SHDMESH)
+		{
+			DEBUG_ASSERTCRASH(m_meshCount < MAX_SHADOW_CASTER_MESHES, ("Too many shadow sub-meshes"));
+
+			ShdMeshClass * shd_mesh = (ShdMeshClass *)hlod->Peek_Lod_Model(top,i);
+
+			for (int sub_mesh_index=0; sub_mesh_index < shd_mesh->Get_Sub_Mesh_Count(); sub_mesh_index++) {
+				ShdSubMeshClass * sub_mesh = shd_mesh->Peek_Sub_Mesh(sub_mesh_index);
+
+				if (!sub_mesh->Get_Flag(MeshGeometryClass::CAST_SHADOW))
+					continue; // CNC3 (gth) Only cast shadows from meshes with the shadow flag ENABLED!
+
+				//transparent meshes that don't have forced shadows will not cast volumetric shadows
+				if (shd_mesh->Is_Translucent() && !sub_mesh->Get_Flag(MeshGeometryClass::CAST_SHADOW))
+					continue;
+
+				// skin meshes should never cast a volumetric shadow
+				if (sub_mesh->Get_Flag(MeshGeometryClass::SKIN))
+					continue;
+
+				geomMesh->m_mesh = nullptr; //hope this doesn't cause problems!
+				geomMesh->m_meshRobjIndex=i;
+
+				// Count the polygons and vertices
+				geomMesh->m_numVerts = sub_mesh->Get_Vertex_Count();
+				geomMesh->m_numPolygons = sub_mesh->Get_Polygon_Count();
+
+				geomMesh->m_verts=sub_mesh->Get_Vertex_Array();
+				geomMesh->m_polygons=sub_mesh->Get_Polygon_Array();
+
+				if (geomMesh->m_numVerts > MAX_SHADOW_VOLUME_VERTS)
+					return FALSE;	//too many vertices to process
+
+				//reset index of all vertices
+				memset(vertParent,0xffffffff,sizeof(vertParent));
+				newVertexCount=geomMesh->m_numVerts;
+				//Find all duplicated vertices.
+				for (j=0; j<geomMesh->m_numVerts; j++)
+				{
+					if (vertParent[j] != 0xffff)
+						continue;	//this vertex has already been processed
+
+					const Vector3 *v_curr=&geomMesh->m_verts[j];
+
+					for (k=j+1; k<geomMesh->m_numVerts; k++)
+					{
+						Vector3 len(*v_curr - geomMesh->m_verts[k]);
+						if (len.Length2() == 0)
+						{
+							//found duplicate vertex
+							vertParent[k]=j;
+							newVertexCount--;	//decrease total vertices since duplicate found.
+						}
+					}
+					vertParent[j]=j;	//first instance of new vertex
+				}
+				geomMesh->m_parentVerts = new UnsignedShort[geomMesh->m_numVerts];
+				memcpy(geomMesh->m_parentVerts,vertParent,sizeof(UnsignedShort)*geomMesh->m_numVerts);
+				geomMesh->m_numVerts=newVertexCount;	//adjust actual vertex count to ignore duplicates
+				m_numTotalsVerts += newVertexCount;
+				geomMesh->m_parentGeometry = this;
+
+				// build our neighboring polygon information
+//				geomMesh->buildPolygonNeighbors();
+
+				geomMesh++;
+				m_meshCount++;
+
+			}
+		}
+#endif //(cnc3)(gth) Support for ShaderMeshes!
+
 	}
 
 //	for (i = 0; i < AdditionalModels.Count(); i++) {
@@ -739,7 +990,7 @@ Int W3DShadowGeometry::initFromMesh(RenderObjClass *robj)
 	m_numTotalsVerts=newVertexCount;
 
 	// build our neighboring polygon information
-	geomMesh->buildPolygonNeighbors();
+//	geomMesh->buildPolygonNeighbors();
 
 	return TRUE;
 }
@@ -781,6 +1032,9 @@ W3DShadowGeometryMesh::~W3DShadowGeometryMesh()
 // ============================================================================
 PolyNeighbor *W3DShadowGeometryMesh::GetPolyNeighbor( Int polyIndex )
 {
+if (!m_polyNeighbors) {
+	buildPolygonNeighbors();
+}
 
 	// sanity
 	if( polyIndex < 0 || polyIndex >= m_numPolyNeighbors )
@@ -805,6 +1059,8 @@ void W3DShadowGeometryMesh::buildPolygonNeighbors()
 {
 	Int numPolys;
 	Int i, j;
+	// Jani: Make sure we have polygon normals BEFORE we need them...
+	buildPolygonNormals();
 
 	// how many polygons are in our geometry
 	numPolys = GetNumPolygon();
@@ -832,7 +1088,7 @@ void W3DShadowGeometryMesh::buildPolygonNeighbors()
 	// building our neighbor information for the very first time ...
 	// if our current geometry has a different number of polygons than
 	// we had previously calculated we need to delete and reallocate a
-	// new storate space for the neighbor information
+	// new storage space for the neighbor information
 	//
 	if( numPolys != m_numPolyNeighbors )
 	{
@@ -867,11 +1123,10 @@ void W3DShadowGeometryMesh::buildPolygonNeighbors()
 	{
 		Short poly[ 3 ];  // vertex indices for this polygon
 		Short otherPoly[ 3 ];  // vertex indices for other polygon
-		Vector3 vNorm;
 
 		// get the indices of the three triangle points for this polygon
-		GetPolygonIndex( i, poly, 3 );
-		GetPolygonNormal(i,&vNorm);
+		GetPolygonIndex( i, poly );
+		const Vector3& vNorm=GetPolygonNormal(i);
 
 		// find the neighbors of this polygon
 		for( j = 0; j < m_numPolyNeighbors; j++ )
@@ -886,7 +1141,7 @@ void W3DShadowGeometryMesh::buildPolygonNeighbors()
 				continue;
 
 			// get the vertex index information for this other polygon
-			GetPolygonIndex( j, otherPoly, 3 );
+			GetPolygonIndex( j, otherPoly );
 
 			//
 			// if 2 of the 3 vertex indices are the same then these polygons
@@ -914,9 +1169,9 @@ void W3DShadowGeometryMesh::buildPolygonNeighbors()
 							diff1 = a-index1Pos[0];
 							diff2 = b-index1Pos[1];
 							if ( ((diff1&0x80000000)^((abs(diff1)&2)<<30)) != ((diff2&0x80000000)^((abs(diff2)&2)<<30)))
-							{	Vector3 vOtherNorm;
+							{
 
-								GetPolygonNormal(j,&vOtherNorm);
+								const Vector3& vOtherNorm=GetPolygonNormal(j);
 
 								//Check if the 2 polygons face in exactly opposite directions - don't allow this type of neighbor.
 								if (fabs(Vector3::Dot_Product(vOtherNorm,vNorm) + 1.0f) <= 0.01f)
@@ -962,15 +1217,15 @@ void W3DShadowGeometryMesh::buildPolygonNeighbors()
 				//
 				if (a == MAX_POLYGON_NEIGHBORS)
 				{
-					Vector3 pv[3];
+//					Vector3 pv[3];
 //					char errorText[255];
 
-					GetVertex (poly[0], &pv[0]);
-					GetVertex (poly[1], &pv[1]);
-					GetVertex (poly[2], &pv[2]);
+//					GetVertex (poly[0], &pv[0]);
+//					GetVertex (poly[1], &pv[1]);
+//					GetVertex (poly[2], &pv[2]);
 
-					pv[0] = pv[0] + pv[1] + pv[2];
-					pv[0] /= 3.0f;	//find center of polygon
+//					pv[0] = pv[0] + pv[1] + pv[2];
+//					pv[0] /= 3.0f;	//find center of polygon
 
 //					sprintf(errorText,"%s: Shadow Polygon with too many neighbors at %f,%f,%f",m_parentGeometry->Get_Name(),pv[0].X,pv[0].Y,pv[0].Z);
 //					DEBUG_LOG(("****%s Shadow Polygon with too many neighbors at %f,%f,%f",m_parentGeometry->Get_Name(),pv[0].X,pv[0].Y,pv[0].Z));
@@ -1232,10 +1487,7 @@ void W3DVolumetricShadow::RenderMeshVolume(Int meshIndex, Int lightIndex, const 
 	Geometry *geometry;
 	Int numVerts, numPolys, numIndex;
 
-	//Get D3D Device used by W3D for quicker access.
-	LPDIRECT3DDEVICE8 m_pDev=DX8Wrapper::_Get_D3D_Device8();
-
-	if (!m_pDev)
+	if (!Renderer::Is_Initialized() || Renderer::Is_Device_Lost())
 		return;
 
 	geometry = m_shadowVolume[lightIndex][ meshIndex ];
@@ -1255,16 +1507,14 @@ void W3DVolumetricShadow::RenderMeshVolume(Int meshIndex, Int lightIndex, const 
 	if( numVerts == 0 || numPolys == 0 )
 		return;
 
-	D3DMATRIX dxmWorld = To_D3DMATRIX(*meshXform);
-	m_pDev->SetTransform(D3DTS_WORLD,&dxmWorld);
+	Renderer::Set_Transform(RB_TRANSFORM_WORLD, *meshXform);
 
 	W3DBufferManager::W3DVertexBufferSlot *vbSlot=m_shadowVolumeVB[lightIndex][ meshIndex ];
 	if (!vbSlot)
 		return;
-	if (vbSlot->m_VB->m_DX8VertexBuffer->Get_DX8_Vertex_Buffer() != lastActiveVertexBuffer)
-	{	lastActiveVertexBuffer=vbSlot->m_VB->m_DX8VertexBuffer->Get_DX8_Vertex_Buffer();
-		m_pDev->SetStreamSource(0,lastActiveVertexBuffer,
-			vbSlot->m_VB->m_DX8VertexBuffer->FVF_Info().Get_FVF_Size());	//12 bytes per vertex.
+	if (vbSlot->m_VB->m_renderVertexBuffer != lastActiveVertexBuffer)
+	{	lastActiveVertexBuffer=vbSlot->m_VB->m_renderVertexBuffer;
+		Renderer::Set_Vertex_Buffer(vbSlot->m_VB->m_renderVertexBuffer, 0);
 	}
 
 	DEBUG_ASSERTCRASH(vbSlot->m_size >= numVerts,("Overflowing Shadow Vertex Buffer Slot"));
@@ -1275,14 +1525,20 @@ void W3DVolumetricShadow::RenderMeshVolume(Int meshIndex, Int lightIndex, const 
 
 	DEBUG_ASSERTCRASH(ibSlot->m_size >= numIndex,("Overflowing Shadow Index Buffer Slot"));
 
-	m_pDev->SetIndices(ibSlot->m_IB->m_DX8IndexBuffer->Get_DX8_Index_Buffer(),vbSlot->m_start);
+	Renderer::Set_Index_Buffer(ibSlot->m_IB->m_renderIndexBuffer, vbSlot->m_start);
 
-	if (DX8Wrapper::_Is_Triangle_Draw_Enabled())
+	if (Renderer::Is_Triangle_Draw_Enabled())
 	{
 		Debug_Statistics::Record_DX8_Polys_And_Vertices(numPolys,numVerts,ShaderClass::_PresetOpaqueShader);
-		m_pDev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST,0,numVerts,ibSlot->m_start,numPolys);
+		Renderer::Set_Shadow_Volume_Shader_Active(true);
+		Renderer::Draw_Triangles(ibSlot->m_start, numPolys, 0, numVerts);
+		Renderer::Set_Shadow_Volume_Shader_Active(false);
 	}
 
+	// No Set_*_Buffer(nullptr) cleanup here: static shadow volume VBs
+	// come from W3DBufferManager, are NOT AppendLock'd each frame, and
+	// the lastActiveVertexBuffer optimization above assumes the cached
+	// binding persists across calls. Clearing it would desync the cache.
 }
 
 void W3DVolumetricShadow::RenderDynamicMeshVolume(Int meshIndex, Int lightIndex, const Matrix3D *meshXform)
@@ -1292,12 +1548,8 @@ void W3DVolumetricShadow::RenderDynamicMeshVolume(Int meshIndex, Int lightIndex,
 	SHADOW_DYNAMIC_VOLUME_VERTEX* pvVertices;
 	UnsignedShort *pvIndices;
 
-	//Get D3D Device used by W3D for quicker access.
-	LPDIRECT3DDEVICE8 m_pDev=DX8Wrapper::_Get_D3D_Device8();
-
-	if (!m_pDev)
+	if (!Renderer::Is_Initialized() || Renderer::Is_Device_Lost())
 		return;
-
 
 	geometry = m_shadowVolume[lightIndex][ meshIndex ];
 
@@ -1317,73 +1569,82 @@ void W3DVolumetricShadow::RenderDynamicMeshVolume(Int meshIndex, Int lightIndex,
 		return;
 
 
-	if (nShadowVertsInBuf > (SHADOW_VERTEX_SIZE-numVerts))	//check if room for model verts
+	// Wrap-around (DISCARD) when the buffer can't fit this batch.
+	const int vertexCapacity = ShadowDynamicVertexCapacity();
+	const int indexCapacity = ShadowDynamicIndexCapacity();
+	if (numVerts > vertexCapacity || numIndex > indexCapacity)
 	{
-		//flush the buffer by drawing the contents and re-locking again
-		if (shadowVertexBufferD3D->Lock(0,numVerts*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX),(unsigned char**)&pvVertices,D3DLOCK_DISCARD) != D3D_OK)
-			return;
-		nShadowVertsInBuf=0;
-		nShadowStartBatchVertex=0;
+		LogVolumetricShadowPath("render-dynamic-skip", m_robj, nullptr, nullptr,
+			numPolys, "shadow-volume-batch-exceeds-dynamic-buffer");
+		return;
 	}
-	else
-	{	if (shadowVertexBufferD3D->Lock(nShadowVertsInBuf*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX),numVerts*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX), (unsigned char**)&pvVertices,D3DLOCK_NOOVERWRITE) != D3D_OK)
-			return;
+
+	const bool wrapVerts = (nShadowVertsInBuf > (vertexCapacity - numVerts));
+	if (wrapVerts) {
+		nShadowVertsInBuf = 0;
+		nShadowStartBatchVertex = 0;
 	}
+	{
+		const unsigned vbFlags = wrapVerts ? RB_LOCK_DISCARD : RB_LOCK_NOOVERWRITE;
+		VertexBufferClass::AppendLockClass vbLock(shadowVertexBuffer, nShadowVertsInBuf, numVerts, vbFlags);
+		pvVertices = (SHADOW_DYNAMIC_VOLUME_VERTEX *)vbLock.Get_Vertex_Array();
 #ifdef SV_DEBUG
-	srand(0x1345465);
+		srand(0x1345465);
 #endif
-	if(pvVertices)
-	{
-#ifdef SV_DEBUG
-		for (Int i=0; i<numVerts; i++)
+		if (pvVertices)
 		{
-			(*((Vector3 *)pvVertices))=*geometry->GetVertex(i);	//cast is valid since both start with xyz
-			pvVertices->diffuse=(rand()%255) | ((rand()%255)<<8) | ((rand()%255)<<16);
-			pvVertices++;
-		}
+#ifdef SV_DEBUG
+			for (Int i=0; i<numVerts; i++)
+			{
+				(*((Vector3 *)pvVertices))=*geometry->GetVertex(i);
+				pvVertices->diffuse=(rand()%255) | ((rand()%255)<<8) | ((rand()%255)<<16);
+				pvVertices++;
+			}
 #else
-		memcpy(pvVertices,geometry->GetVertex(0),numVerts*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX));
+			memcpy(pvVertices,geometry->GetVertex(0),numVerts*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX));
 #endif
+		}
 	}
 
-	shadowVertexBufferD3D->Unlock();
-
-	if (nShadowIndicesInBuf > (SHADOW_INDEX_SIZE-numIndex))	//check if room for model verts
+	const bool wrapIndices = (nShadowIndicesInBuf > (indexCapacity - numIndex));
+	if (wrapIndices) {
+		nShadowIndicesInBuf = 0;
+		nShadowStartBatchIndex = 0;
+	}
 	{
-		//flush the buffer by drawing the contents and re-locking again
-		if (shadowIndexBufferD3D->Lock(0,numIndex*sizeof(short),(unsigned char**)&pvIndices,D3DLOCK_DISCARD) != D3D_OK)
-			return;
-		nShadowIndicesInBuf=0;
-		nShadowStartBatchIndex=0;
-	}
-	else
-	{	if (shadowIndexBufferD3D->Lock(nShadowIndicesInBuf*sizeof(short),numIndex*sizeof(short), (unsigned char**)&pvIndices,D3DLOCK_NOOVERWRITE) != D3D_OK)
-			return;
+		const unsigned ibFlags = wrapIndices ? RB_LOCK_DISCARD : RB_LOCK_NOOVERWRITE;
+		IndexBufferClass::AppendLockClass ibLock(shadowIndexBuffer, nShadowIndicesInBuf, numIndex, ibFlags);
+		pvIndices = ibLock.Get_Index_Array();
+		if (pvIndices)
+		{
+			memcpy(pvIndices,geometry->GetPolygonIndex(0,(short *)pvIndices),numPolys*3*sizeof(short));
+		}
 	}
 
+	// TheSuperHackers @refactor bobtista 15/04/2026 route through
+	// Renderer:: so DX8Wrapper flushes cached stencil/blend state
+	// before the shadow draw. Clear texture stages to prevent stale
+	// terrain textures from bleeding onto the stencil volume verts.
+	Renderer::Set_Texture(0, nullptr);
+	Renderer::Set_Texture(1, nullptr);
+	Renderer::Set_Index_Buffer(shadowIndexBuffer, nShadowStartBatchVertex);
+	Renderer::Set_Transform(RB_TRANSFORM_WORLD, *meshXform);
+	Renderer::Set_Vertex_Buffer(shadowVertexBuffer, 0);
+	Renderer::Set_Vertex_Shader(SHADOW_DYNAMIC_VOLUME_FVF);
+	lastActiveVertexBuffer = shadowVertexBuffer;
 
-	if(pvIndices)
-	{
-		memcpy(pvIndices,geometry->GetPolygonIndex(0,(short *)pvIndices,3),numPolys*3*sizeof(short));
-	}
-
-	shadowIndexBufferD3D->Unlock();
-
-	m_pDev->SetIndices(shadowIndexBufferD3D,nShadowStartBatchVertex);
-
-	D3DMATRIX dxmWorld = To_D3DMATRIX(*meshXform);
-	m_pDev->SetTransform(D3DTS_WORLD,&dxmWorld);
-
-	if (shadowVertexBufferD3D != lastActiveVertexBuffer)
-	{	m_pDev->SetStreamSource(0,shadowVertexBufferD3D,sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX));
-		lastActiveVertexBuffer = shadowVertexBufferD3D;
-	}
-
-	if (DX8Wrapper::_Is_Triangle_Draw_Enabled())
+	if (Renderer::Is_Triangle_Draw_Enabled())
 	{
 		Debug_Statistics::Record_DX8_Polys_And_Vertices(numPolys,numVerts,ShaderClass::_PresetOpaqueShader);
-		m_pDev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST,0,numVerts,nShadowStartBatchIndex,numPolys);
+		Renderer::Set_Shadow_Volume_Shader_Active(true);
+		Renderer::Draw_Triangles(nShadowStartBatchIndex, numPolys, 0, numVerts);
+		Renderer::Set_Shadow_Volume_Shader_Active(false);
 	}
+
+	// Release engine refs on the shadow ring buffers so the next
+	// AppendLockClass (which asserts !Engine_Refs) can proceed.
+	Renderer::Set_Vertex_Buffer(nullptr, 0);
+	Renderer::Set_Index_Buffer(nullptr, 0);
 
 	nShadowVertsInBuf += numVerts;
 	nShadowStartBatchVertex=nShadowVertsInBuf;
@@ -1431,10 +1692,7 @@ void W3DVolumetricShadow::RenderMeshVolumeBounds(Int meshIndex, Int lightIndex, 
 
 	static Vector3 verts[8];
 
-	//Get D3D Device used by W3D for quicker access.
-	LPDIRECT3DDEVICE8 m_pDev=DX8Wrapper::_Get_D3D_Device8();
-
-	if (!m_pDev)
+	if (!Renderer::Is_Initialized() || Renderer::Is_Device_Lost())
 		return;
 
 	Vector3 meshPosition;
@@ -1469,72 +1727,74 @@ void W3DVolumetricShadow::RenderMeshVolumeBounds(Int meshIndex, Int lightIndex, 
 		return;
 
 
-	if (nShadowVertsInBuf > (SHADOW_VERTEX_SIZE-numVerts))	//check if room for model verts
+	const int vertexCapacity = ShadowDynamicVertexCapacity();
+	const int indexCapacity = ShadowDynamicIndexCapacity();
+	if (numVerts > vertexCapacity || numIndex > indexCapacity)
 	{
-		//flush the buffer by drawing the contents and re-locking again
-		if (shadowVertexBufferD3D->Lock(0,numVerts*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX),(unsigned char**)&pvVertices,D3DLOCK_DISCARD) != D3D_OK)
-			return;
-		nShadowVertsInBuf=0;
-		nShadowStartBatchVertex=0;
+		return;
 	}
-	else
-	{	if (shadowVertexBufferD3D->Lock(nShadowVertsInBuf*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX),numVerts*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX), (unsigned char**)&pvVertices,D3DLOCK_NOOVERWRITE) != D3D_OK)
-			return;
+
+	const bool wrapVerts = (nShadowVertsInBuf > (vertexCapacity - numVerts));
+	if (wrapVerts) {
+		nShadowVertsInBuf = 0;
+		nShadowStartBatchVertex = 0;
 	}
-	srand(0x1345465);
-	if(pvVertices)
-	{	for (Int i=0; i<8; i++)
-		{
-			pvVertices->x=verts[i][0];
-			pvVertices->y=verts[i][1];
-			pvVertices->z=verts[i][2];
+	{
+		const unsigned vbFlags = wrapVerts ? RB_LOCK_DISCARD : RB_LOCK_NOOVERWRITE;
+		VertexBufferClass::AppendLockClass vbLock(shadowVertexBuffer, nShadowVertsInBuf, numVerts, vbFlags);
+		pvVertices = (SHADOW_DYNAMIC_VOLUME_VERTEX *)vbLock.Get_Vertex_Array();
+		srand(0x1345465);
+		if (pvVertices)
+		{	for (Int i=0; i<8; i++)
+			{
+				pvVertices->x=verts[i][0];
+				pvVertices->y=verts[i][1];
+				pvVertices->z=verts[i][2];
 #ifdef SV_DEBUG
-			pvVertices->diffuse=(rand()%255) | ((rand()%255)<<8) | ((rand()%255)<<16);
+				pvVertices->diffuse=(rand()%255) | ((rand()%255)<<8) | ((rand()%255)<<16);
 #endif
-			pvVertices++;
+				pvVertices++;
+			}
 		}
 	}
 
-	shadowVertexBufferD3D->Unlock();
-
-	if (nShadowIndicesInBuf > (SHADOW_INDEX_SIZE-numIndex))	//check if room for model verts
-	{
-		//flush the buffer by drawing the contents and re-locking again
-		if (shadowIndexBufferD3D->Lock(0,numIndex*sizeof(short),(unsigned char**)&pvIndices,D3DLOCK_DISCARD) != D3D_OK)
-			return;
-		nShadowIndicesInBuf=0;
-		nShadowStartBatchIndex=0;
+	const bool wrapIndices = (nShadowIndicesInBuf > (indexCapacity - numIndex));
+	if (wrapIndices) {
+		nShadowIndicesInBuf = 0;
+		nShadowStartBatchIndex = 0;
 	}
-	else
-	{	if (shadowIndexBufferD3D->Lock(nShadowIndicesInBuf*sizeof(short),numIndex*sizeof(short), (unsigned char**)&pvIndices,D3DLOCK_NOOVERWRITE) != D3D_OK)
-			return;
-	}
-
-
-	if(pvIndices)
 	{
-		for (Int i=0; i<numPolys; i++,pvIndices+=3)
+		const unsigned ibFlags = wrapIndices ? RB_LOCK_DISCARD : RB_LOCK_NOOVERWRITE;
+		IndexBufferClass::AppendLockClass ibLock(shadowIndexBuffer, nShadowIndicesInBuf, numIndex, ibFlags);
+		pvIndices = ibLock.Get_Index_Array();
+		if (pvIndices)
 		{
-			pvIndices[0] = _BoxFaces[i][0];
-			pvIndices[1] = _BoxFaces[i][1];
-			pvIndices[2] = _BoxFaces[i][2];
+			for (Int i=0; i<numPolys; i++,pvIndices+=3)
+			{
+				pvIndices[0] = _BoxFaces[i][0];
+				pvIndices[1] = _BoxFaces[i][1];
+				pvIndices[2] = _BoxFaces[i][2];
+			}
 		}
 	}
 
-	shadowIndexBufferD3D->Unlock();
-
-	m_pDev->SetIndices(shadowIndexBufferD3D,nShadowStartBatchVertex);
-
+	Renderer::Set_Texture(0, nullptr);
+	Renderer::Set_Texture(1, nullptr);
+	Renderer::Set_Index_Buffer(shadowIndexBuffer, nShadowStartBatchVertex);
 
 	//todo: replace this with mesh transform
-	Matrix4x4 mWorld(1);	//identity since boxes are pre-transformed to world space.
-	D3DMATRIX dxmWorld = To_D3DMATRIX(mWorld);
-	m_pDev->SetTransform(D3DTS_WORLD,&dxmWorld);
+	Matrix3D mWorld(true);	//identity since boxes are pre-transformed to world space.
+	Renderer::Set_Transform(RB_TRANSFORM_WORLD, mWorld);
 
-	m_pDev->SetStreamSource(0,shadowVertexBufferD3D,sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX));
-	m_pDev->SetVertexShader(SHADOW_DYNAMIC_VOLUME_FVF);
+	Renderer::Set_Vertex_Buffer(shadowVertexBuffer, 0);
+	Renderer::Set_Vertex_Shader(SHADOW_DYNAMIC_VOLUME_FVF);
 
-	m_pDev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST,0,numVerts,nShadowStartBatchIndex,numPolys);
+	Renderer::Set_Shadow_Volume_Shader_Active(true);
+	Renderer::Draw_Triangles(nShadowStartBatchIndex, numPolys, 0, numVerts);
+	Renderer::Set_Shadow_Volume_Shader_Active(false);
+
+	Renderer::Set_Vertex_Buffer(nullptr, 0);
+	Renderer::Set_Index_Buffer(nullptr, 0);
 
 	nShadowVertsInBuf += numVerts;
 	nShadowStartBatchVertex=nShadowVertsInBuf;
@@ -1554,6 +1814,7 @@ W3DVolumetricShadow::W3DVolumetricShadow()
 	m_geometry = nullptr;
 	m_shadowLengthScale = 0.0f;
 	m_extraExtrusionPadding = 0.0f;
+	m_useVerticalShadowProjection = FALSE;
 	m_robj = nullptr;
 	m_isEnabled = TRUE;
 	m_isInvisibleEnabled = FALSE;
@@ -1611,6 +1872,14 @@ W3DVolumetricShadow::~W3DVolumetricShadow()
 	m_geometry=nullptr;
 	m_robj=nullptr;
 
+}
+
+Bool W3DVolumetricShadow::shouldUseClosedShadowVolume() const
+{
+	if (Renderer::Is_Initialized() && Renderer::Needs_Closed_Shadow_Volumes())
+		return TRUE;
+
+	return FALSE;
 }
 
 void W3DVolumetricShadow::SetGeometry( W3DShadowGeometry *geometry )
@@ -1698,7 +1967,7 @@ void W3DVolumetricShadow::Update()
 			groundHeight=TheTerrainLogic->getGroundHeight(pos.X,pos.Y);	//logic knows about bridges so use if available.
 		else
 			groundHeight=TheTerrainRenderObject->getHeightMapHeight(pos.X,pos.Y, nullptr);
-   		if (fabs(pos.Z - groundHeight) >= AIRBORNE_UNIT_GROUND_DELTA)
+		if (fabs(pos.Z - groundHeight) >= AIRBORNE_UNIT_GROUND_DELTA)
    		{
  			Real extent = MAX_SHADOW_LENGTH_EXTRA_AIRBORNE_SCALE_FACTOR * m_robjExtent;
  			if (WWMath::Fabsf_Legacy(pos.X - bcX) > (beX + extent) ||
@@ -1708,7 +1977,27 @@ void W3DVolumetricShadow::Update()
 
 			//this unit is above ground, extend shadow volume to reach lowest point on the terrain plus extra bit to make
 			//sure shadow goes under ground.
-   			updateVolumes(fabs(pos.Z - TheTerrainRenderObject->getMinHeight()) + SHADOW_EXTRUSION_BUFFER);
+			Real airborneZOffset = fabs(pos.Z - TheTerrainRenderObject->getMinHeight()) + SHADOW_EXTRUSION_BUFFER;
+#if defined(GGC_BGFX_RENDERER_METAL)
+			if (Renderer::Is_Initialized())
+			{
+				// TheSuperHackers @bugfix bobtista 14/06/2026 Metal ignores hardware
+				// depth clamp, so open stencil volumes extruded to the map minimum turn
+				// elevated casters into oversized screen-space streaks. Keep the floor
+				// near local ground for Metal casters instead.
+				airborneZOffset = fabs(pos.Z - groundHeight) + SHADOW_EXTRUSION_BUFFER;
+			}
+#else
+			if (Renderer::Is_Initialized()
+				&& m_shadowLengthScale > 10.0f
+				&& Renderer::Needs_Closed_Shadow_Volumes())
+			{
+				airborneZOffset = fabs(pos.Z - groundHeight) - SHADOW_EXTRUSION_BUFFER;
+				if (airborneZOffset < 0.0f)
+					airborneZOffset = 0.0f;
+			}
+#endif
+			updateVolumes(airborneZOffset);
    		}
    		else
  		{
@@ -1770,6 +2059,7 @@ void W3DVolumetricShadow::updateVolumes(Real zoffset)
 			{
 				if (!mesh->Is_Not_Hidden_At_All())
 					continue;
+
 				/**@todo: Getting the transform of the mesh may be forcing a full hierarchy evaluation.
 					Expensive for off-screen models... do we really need this?	*/
 				//Extend floor of model by 'zoffset' to compensate for flying units.
@@ -1861,6 +2151,44 @@ void W3DVolumetricShadow::updateMeshVolume(Int meshIndex, Int lightIndex, const 
 	// cast shadows
 	//
 
+#ifdef CNC3 //(gth) numerical error requires that the axis vectors be normalized...
+
+	//When dealing with infinite light sources, we can assume that the shadow doesn't
+	//change much based on object position.  Only the orientation to light matters.
+	Vector3 va = (Vector3 &)(*prevXForm)[0];
+	Vector3 vb = (Vector3 &)objectToWorld[0];
+	va.Normalize();
+	vb.Normalize();
+	Real cosAngle = WWMath::Fabsf_Legacy(Vector3::Dot_Product(va,vb));
+
+	if (cosAngle >= cosAngleToCare)
+	{
+
+		va = (Vector3 &)(*prevXForm)[1];
+		vb = (Vector3 &)objectToWorld[1];
+		va.Normalize();
+		vb.Normalize();
+		cosAngle = WWMath::Fabsf_Legacy(Vector3::Dot_Product(va,vb));
+
+		if (cosAngle >= cosAngleToCare)
+		{
+			va = (Vector3 &)(*prevXForm)[2];
+			vb = (Vector3 &)objectToWorld[2];
+			va.Normalize();
+			vb.Normalize();
+			cosAngle = WWMath::Fabsf_Legacy(Vector3::Dot_Product(va,vb));
+			if (cosAngle < cosAngleToCare)
+				isMeshRotating=true;
+		}
+		else
+			isMeshRotating =true;
+	}
+	else
+		isMeshRotating =true;
+
+
+#else // CNC3 (old generals code)
+
 #ifdef ASSUME_NEAR_LIGHTSOURCE
 	if (memcmp(&objectToWorld,prevXForm,sizeof(objectToWorld)))
 		isMeshRotating = true; //mesh transform has not changed since last update.
@@ -1877,7 +2205,8 @@ void W3DVolumetricShadow::updateMeshVolume(Int meshIndex, Int lightIndex, const 
 			break;
 		}
 	}
-#endif
+#endif	//near light source
+#endif // CNC3
 
 	// get the light
 	lightPosWorld = TheW3DShadowManager->getLightPosWorld(lightIndex);
@@ -1885,9 +2214,26 @@ void W3DVolumetricShadow::updateMeshVolume(Int meshIndex, Int lightIndex, const 
 	// get the object
 	meshXform->Get_Translation(&objectCenter);	//current mesh position
 
+	const Bool useVerticalShadowProjection =
+#if defined(GGC_BGFX_RENDERER_METAL)
+		m_useVerticalShadowProjection;
+#else
+		FALSE;
+#endif
+
+	if (useVerticalShadowProjection)
+	{
+		// TheSuperHackers @bugfix bobtista 14/06/2026 Air casters should keep
+		// compact stencil shadows directly beneath them. The legacy sun-direction
+		// volume exposes long side walls for elevated casters on bgfx/Metal.
+		lightPosWorld.X = objectCenter.X;
+		lightPosWorld.Y = objectCenter.Y;
+		lightPosWorld.Z = objectCenter.Z + 100000.0f;
+	}
+
 	// check if object has a limit/clamp on shadow length and adjust light
 	// position of necessary.
-	if (m_shadowLengthScale)
+	if (m_shadowLengthScale && !useVerticalShadowProjection)
 	{
 		//Find light's distance from origin in xy plane
 		Real lightXYDistance = sqrt(lightPosWorld.X*lightPosWorld.X + lightPosWorld.Y * lightPosWorld.Y);
@@ -2118,7 +2464,7 @@ void W3DVolumetricShadow::addSilhouetteEdge(Int meshIndex, PolyNeighbor *visible
 	}
 
 	// get the three vertex indices of "visible"
-	geomMesh->GetPolygonIndex( visible->myIndex, visibleIndexList, 3 );
+	geomMesh->GetPolygonIndex( visible->myIndex, visibleIndexList );
 
 	//
 	// we know that 2 of the 3 vertex indices will be present in the edge.
@@ -2187,7 +2533,7 @@ void W3DVolumetricShadow::addNeighborlessEdges(Int meshIndex, PolyNeighbor *us )
 	W3DShadowGeometryMesh *geomMesh = m_geometry->getMesh(meshIndex);
 
 	// get the vertex index list from the geometry
-	geomMesh->GetPolygonIndex( us->myIndex, vertexIndexList, 3 );
+	geomMesh->GetPolygonIndex( us->myIndex, vertexIndexList );
 
 	//
 	// go through each edge, if these indices to NOT appear TOGETHER in
@@ -2262,7 +2608,6 @@ void W3DVolumetricShadow::addSilhouetteIndices(Int meshIndex, Short edgeStart, S
 void W3DVolumetricShadow::buildSilhouette(Int meshIndex, Vector3 *lightPosObject)
 {
 	PolyNeighbor *polyNeighbor;  // the poly we're looking at right now
-	Vector3 normal;  // normal of current polygon
 	Vector3 lightVector;  // vector from light to polygon
 	Bool visibleNeighborless;
 	Int numPolys;  // number of polys in our geometry
@@ -2284,7 +2629,6 @@ void W3DVolumetricShadow::buildSilhouette(Int meshIndex, Vector3 *lightPosObject
 	for( i = 0; i < numPolys; i++ )
 	{
 		Short poly[ 3 ];
-		Vector3 vertex;
 
 		// get this polygon neighbor information
 		polyNeighbor = geomMesh->GetPolyNeighbor( i );
@@ -2293,10 +2637,10 @@ void W3DVolumetricShadow::buildSilhouette(Int meshIndex, Vector3 *lightPosObject
 		polyNeighbor->status = 0;
 
 		// get the normal for this polygon
-		geomMesh->GetPolygonNormal( i, &normal );
+		const Vector3& normal=geomMesh->GetPolygonNormal(i);
 
 		// get the vertex indices at this polygon
-		geomMesh->GetPolygonIndex( i, poly, 3 );
+		geomMesh->GetPolygonIndex( i, poly );
 
 		//
 		// find out "lightVector" to this polygon
@@ -2308,7 +2652,7 @@ void W3DVolumetricShadow::buildSilhouette(Int meshIndex, Vector3 *lightPosObject
 		// this is a good approximation ... an ever broader approximation that
 		// we could use would be the object center
 		//
-		geomMesh->GetVertex( poly[ 0 ], &vertex );
+		const Vector3& vertex=geomMesh->GetVertex( poly[ 0 ] );
 		lightVector= vertex - *lightPosObject;
 
 		//
@@ -2440,11 +2784,150 @@ void W3DVolumetricShadow::buildSilhouette(Int meshIndex, Vector3 *lightPosObject
 // buffer - to be rendered via a dynamic vertex buffer.
 //
 // ============================================================================
+// TheSuperHackers @refactor bobtista 15/04/2026 ear-clipping
+// 2D polygon triangulation. Used to close shadow volume caps for bgfx
+// stencil correctness. Input: 2D XY coordinates of N polygon vertices
+// in loop order. Output: triangle indices (each triangle = 3 shorts
+// referring to local indices [0..N-1]). Returns total index count
+// written, or 0 on failure (non-simple polygon, degenerate).
+static int EarClip2D(const float * xy, int N, short * out_indices)
+{
+	if (N < 3) return 0;
+	if (N == 3)
+	{
+		out_indices[0] = 0; out_indices[1] = 1; out_indices[2] = 2;
+		return 3;
+	}
+
+	// Determine polygon winding via shoelace signed area.
+	float signedArea = 0.0f;
+	int i;
+	int j;
+	for (i = 0; i < N; ++i)
+	{
+		int nextIndex = (i + 1) % N;
+		signedArea += xy[i*2]   * xy[nextIndex*2+1];
+		signedArea -= xy[nextIndex*2]   * xy[i*2+1];
+	}
+	const bool polygonCCW = (signedArea > 0.0f);
+
+	std::vector<int> poly(N);
+	for (i = 0; i < N; ++i)
+	{
+		poly[i] = i;
+	}
+
+	int outCount = 0;
+	int safetyMax = N * N;
+	while (static_cast<int>(poly.size()) > 3 && safetyMax-- > 0)
+	{
+		bool foundEar = false;
+		const int M = static_cast<int>(poly.size());
+		for (i = 0; i < M; ++i)
+		{
+			const int iPrev = poly[(i + M - 1) % M];
+			const int iCurr = poly[i];
+			const int iNext = poly[(i + 1) % M];
+			const float ax = xy[iPrev*2], ay = xy[iPrev*2+1];
+			const float bx = xy[iCurr*2], by = xy[iCurr*2+1];
+			const float cx = xy[iNext*2], cy = xy[iNext*2+1];
+			const float cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+			// Must match polygon winding to be a convex corner (ear candidate).
+			if ((polygonCCW && cross <= 0.0f) || (!polygonCCW && cross >= 0.0f))
+			{
+				continue;
+			}
+			// No other vertex may lie inside triangle (iPrev, iCurr, iNext).
+			bool hasInside = false;
+			for (j = 0; j < M; ++j)
+			{
+				const int iTest = poly[j];
+				if (iTest == iPrev || iTest == iCurr || iTest == iNext)
+				{
+					continue;
+				}
+				const float px = xy[iTest*2], py = xy[iTest*2+1];
+				const float d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+				const float d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+				const float d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+				const bool hasNeg = (d1 < 0.0f) || (d2 < 0.0f) || (d3 < 0.0f);
+				const bool hasPos = (d1 > 0.0f) || (d2 > 0.0f) || (d3 > 0.0f);
+				if (!(hasNeg && hasPos))
+				{
+					hasInside = true;
+					break;
+				}
+			}
+			if (!hasInside)
+			{
+				out_indices[outCount++] = static_cast<short>(iPrev);
+				out_indices[outCount++] = static_cast<short>(iCurr);
+				out_indices[outCount++] = static_cast<short>(iNext);
+				poly.erase(poly.begin() + i);
+				foundEar = true;
+				break;
+			}
+		}
+		if (!foundEar) return 0; // Non-simple polygon.
+	}
+	if (poly.size() == 3)
+	{
+		out_indices[outCount++] = static_cast<short>(poly[0]);
+		out_indices[outCount++] = static_cast<short>(poly[1]);
+		out_indices[outCount++] = static_cast<short>(poly[2]);
+	}
+	return outCount;
+}
+
+#if defined(RTS_DEBUG)
+// TheSuperHackers @debug bobtista 15/04/2026 mesh edge-
+// manifold audit. A closed 2-manifold has every undirected edge used
+// by EXACTLY TWO triangles. Open tubes have some edges used once (the
+// "rim" edges). Logs the first N distinct audits per construction path.
+static void AuditShadowVolumeEdges(Geometry * shadowVolume, int vertexCount,
+                                   int polygonCount, const char * tag)
+{
+	static int s_auditCount = 0;
+	if (s_auditCount++ >= 20)
+	{
+		return;
+	}
+
+	std::map<std::pair<int,int>, int> edgeCount;
+	for (int p = 0; p < polygonCount; ++p)
+	{
+		short idx[3];
+		shadowVolume->GetPolygonIndex(p, idx);
+		for (int e = 0; e < 3; ++e)
+		{
+			int a = idx[e];
+			int b = idx[(e+1) % 3];
+			if (a > b)
+			{
+				std::swap(a, b);
+			}
+			edgeCount[std::make_pair(a, b)]++;
+		}
+	}
+	int used1 = 0, used2 = 0, usedOther = 0;
+	for (auto & kv : edgeCount)
+	{
+		if (kv.second == 1) ++used1;
+		else if (kv.second == 2) ++used2;
+		else ++usedOther;
+	}
+	WWDEBUG_SAY(("[SHADOW MESH AUDIT] %s verts=%d tris=%d edges=%zu "
+	             "used_once=%d used_twice=%d used_3+=%d %s",
+	             tag, vertexCount, polygonCount, edgeCount.size(),
+	             used1, used2, usedOther,
+	             (used1 == 0 && usedOther == 0) ? "CLOSED_MANIFOLD" : "OPEN_OR_NON_MANIFOLD"));
+}
+#endif
+
 void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowExtrudeDistance, Int volumeIndex, Int meshIndex )
 {
 	Geometry *shadowVolume;
 	Vector3 extrude2;  // the polypoints extruded from edge and light
-	Vector3 edgeVertex2;  // second edge of silhouette
 	Short indexList[ 3 ];
 	Int i,k;
 	Int vertexCount;
@@ -2502,14 +2985,15 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 
 	//Insert the first vertex and extrusion into strip.
 	// get edge point
-	geomMesh->GetVertex( silhouetteIndices[ 0 ], &edgeVertex2 );
+	const Vector3& ev2=  // second edge of silhouette
+		geomMesh->GetVertex( silhouetteIndices[ 0 ] );
 
 	// take one edge point and extrude away from the light
-	extrude2 = edgeVertex2 - *lightPosObject;
+	extrude2 = ev2 - *lightPosObject;
 	extrude2 *= shadowExtrudeDistance;
-	extrude2 += edgeVertex2;
+	extrude2 += ev2;
 
-	shadowVolume->SetVertex( vertexCount, &edgeVertex2 );
+	shadowVolume->SetVertex( vertexCount, &ev2 );
 	shadowVolume->SetVertex( vertexCount + 1, &extrude2 );
 
 	vertexCount=2;
@@ -2545,18 +3029,18 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 				indexList[ 0 ] = lastEdgeVertex2Index;  // lastedgeVertex2 index
 				indexList[ 1 ] = lastExtrude2Index;  // lastextrude2 index
 				indexList[ 2 ] = stripStartVertex;  // edgeVertex2 index
-				shadowVolume->SetPolygonIndex( polygonCount, indexList, 3 );
+				shadowVolume->SetPolygonIndex( polygonCount, indexList );
 
 				indexList[ 0 ] = stripStartVertex;  // edgeVertex2 index
 				indexList[ 1 ] = lastExtrude2Index;  // extrude1 index
 				indexList[ 2 ] = stripStartVertex+1;  // extrude2 index
-				shadowVolume->SetPolygonIndex( polygonCount + 1, indexList, 3 );
+				shadowVolume->SetPolygonIndex( polygonCount + 1, indexList );
 			}
 			else
 			{
 				//add end of strip.  Finishes the last 2 polygons.
-				geomMesh->GetVertex( currentEdgeEnd, &edgeVertex2 );
-				shadowVolume->SetVertex( vertexCount, &edgeVertex2 );
+				const Vector3& ev=geomMesh->GetVertex(currentEdgeEnd);
+				shadowVolume->SetVertex( vertexCount, &ev );
 
 				//
 				// add the polygon consisting of the two edge vertices and the
@@ -2565,19 +3049,19 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 				indexList[ 0 ] = lastEdgeVertex2Index;  // lastedgeVertex2 index
 				indexList[ 1 ] = lastExtrude2Index;  // lastextrude2 index
 				indexList[ 2 ] = vertexCount;  // edgeVertex2 index
-				shadowVolume->SetPolygonIndex( polygonCount, indexList, 3 );
+				shadowVolume->SetPolygonIndex( polygonCount, indexList );
 
 				// take the other edge point and extrude away from light
-				extrude2 = edgeVertex2 - *lightPosObject;
+				extrude2 = ev - *lightPosObject;
 				extrude2 *= shadowExtrudeDistance;
-				extrude2 += edgeVertex2;
+				extrude2 += ev;
 				// add the one new vertex
 				shadowVolume->SetVertex( vertexCount + 1, &extrude2 );
 
 				indexList[ 0 ] = vertexCount;  // edgeVertex2 index
 				indexList[ 1 ] = lastExtrude2Index;  // extrude1 index
 				indexList[ 2 ] = vertexCount+1;  // extrude2 index
-				shadowVolume->SetPolygonIndex( polygonCount + 1, indexList, 3 );
+				shadowVolume->SetPolygonIndex( polygonCount + 1, indexList );
 
 				lastEdgeVertex2Index=vertexCount;
 				lastExtrude2Index=vertexCount+1;
@@ -2595,11 +3079,11 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 			}
 
 			//Start a new strip by adding first vertex and extrusion.
-			geomMesh->GetVertex( silhouetteIndices[ i+2 ], &edgeVertex2 );
+			const Vector3& ev=geomMesh->GetVertex( silhouetteIndices[ i+2 ] );
 			// take one edge point and extrude away from the light
-			extrude2 = edgeVertex2 - *lightPosObject;
+			extrude2 = ev - *lightPosObject;
 			extrude2 *= shadowExtrudeDistance;
-			extrude2 += edgeVertex2;
+			extrude2 += ev;
 
 			lastEdgeVertex2Index=vertexCount;
 			lastExtrude2Index=vertexCount + 1;
@@ -2607,7 +3091,7 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 			stripStartIndex=silhouetteIndices[ i+2 ];
 			stripStartVertex=lastEdgeVertex2Index;
 
-			shadowVolume->SetVertex( lastEdgeVertex2Index, &edgeVertex2 );
+			shadowVolume->SetVertex( lastEdgeVertex2Index, &ev );
 			shadowVolume->SetVertex( lastExtrude2Index, &extrude2 );
 			vertexCount += 2;
 
@@ -2622,8 +3106,8 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 		{
 			//continue existing strip by adding extra vertex and extrusion
 
-			geomMesh->GetVertex( currentEdgeEnd, &edgeVertex2 );
-			shadowVolume->SetVertex( vertexCount, &edgeVertex2 );
+			const Vector3& ev=geomMesh->GetVertex( currentEdgeEnd );
+			shadowVolume->SetVertex( vertexCount, &ev );
 			//
 			// add the polygon consisting of the two edge vertices and the
 			// first extruded point
@@ -2631,12 +3115,12 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 			indexList[ 0 ] = lastEdgeVertex2Index;  // lastedgeVertex2 index
 			indexList[ 1 ] = lastExtrude2Index;  // lastextrude2 index
 			indexList[ 2 ] = vertexCount;  // edgeVertex2 index
-			shadowVolume->SetPolygonIndex( polygonCount, indexList, 3 );
+			shadowVolume->SetPolygonIndex( polygonCount, indexList );
 
 			// take the other edge point and extrude away from light
-			extrude2 = edgeVertex2 - *lightPosObject;
+			extrude2 = ev - *lightPosObject;
 			extrude2 *= shadowExtrudeDistance;
-			extrude2 += edgeVertex2;
+			extrude2 += ev;
 
 			// add the one new vertex
 			shadowVolume->SetVertex( vertexCount + 1, &extrude2 );
@@ -2644,7 +3128,7 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 			indexList[ 0 ] = vertexCount;  // edgeVertex2 index
 			indexList[ 1 ] = lastExtrude2Index;  // extrude1 index
 			indexList[ 2 ] = vertexCount+1;  // extrude2 index
-			shadowVolume->SetPolygonIndex( polygonCount + 1, indexList, 3 );
+			shadowVolume->SetPolygonIndex( polygonCount + 1, indexList );
 
 			lastEdgeVertex2Index=vertexCount;
 			lastExtrude2Index=vertexCount+1;
@@ -2659,8 +3143,65 @@ void W3DVolumetricShadow::constructVolume( Vector3 *lightPosObject,Real shadowEx
 #endif
 	}
 
+	if (shouldUseClosedShadowVolume())
+	{
+		for (i = 0; i < geomMesh->GetNumPolygon(); ++i)
+		{
+			PolyNeighbor *polyNeighbor = geomMesh->GetPolyNeighbor(i);
+			if (polyNeighbor == nullptr || !BitIsSet(polyNeighbor->status, POLY_VISIBLE))
+				continue;
+
+			Short poly[3];
+			geomMesh->GetPolygonIndex(i, poly);
+			Short capIndex[3];
+			for (k = 0; k < 3; ++k)
+			{
+				const Vector3& v = geomMesh->GetVertex(poly[k]);
+				shadowVolume->SetVertex(vertexCount + k, &v);
+				extrude2 = v - *lightPosObject;
+				extrude2 *= shadowExtrudeDistance;
+				extrude2 += v;
+				shadowVolume->SetVertex(vertexCount + 3 + k, &extrude2);
+			}
+
+			if (BgfxFlipShadowVolumeCapWinding())
+			{
+				capIndex[0] = vertexCount;
+				capIndex[1] = vertexCount + 2;
+				capIndex[2] = vertexCount + 1;
+			}
+			else
+			{
+				capIndex[0] = vertexCount;
+				capIndex[1] = vertexCount + 1;
+				capIndex[2] = vertexCount + 2;
+			}
+			shadowVolume->SetPolygonIndex(polygonCount++, capIndex);
+
+			if (BgfxFlipShadowVolumeCapWinding())
+			{
+				capIndex[0] = vertexCount + 3;
+				capIndex[1] = vertexCount + 4;
+				capIndex[2] = vertexCount + 5;
+			}
+			else
+			{
+				capIndex[0] = vertexCount + 5;
+				capIndex[1] = vertexCount + 4;
+				capIndex[2] = vertexCount + 3;
+			}
+			shadowVolume->SetPolygonIndex(polygonCount++, capIndex);
+
+			vertexCount += 6;
+		}
+	}
+
 	shadowVolume->SetNumActivePolygon(polygonCount);
 	shadowVolume->SetNumActiveVertex(vertexCount);
+
+#if defined(RTS_DEBUG)
+	AuditShadowVolumeEdges(shadowVolume, vertexCount, polygonCount, "constructVolume(dynamic)");
+#endif
 }
 
 // Copies a position into a shadow volume vertex.
@@ -2725,6 +3266,12 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 		assert( 0 );
 		return;
 
+	}
+
+	geomMesh = m_geometry->getMesh(meshIndex);
+	if (geomMesh == nullptr)
+	{
+		return;
 	}
 
 	//*****************************************************************************************/
@@ -2833,6 +3380,19 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			maxStripLength=__max(maxStripLength,stripLength);
 	#endif
 		}
+
+		if (Renderer::Is_Initialized() && Renderer::Needs_Closed_Shadow_Volumes())
+		{
+			for (i = 0; i < geomMesh->GetNumPolygon(); ++i)
+			{
+				PolyNeighbor *polyNeighbor = geomMesh->GetPolyNeighbor(i);
+				if (polyNeighbor != nullptr && BitIsSet(polyNeighbor->status, POLY_VISIBLE))
+				{
+					vertexCount += 6;
+					polygonCount += 2;
+				}
+			}
+		}
 	}
 	//***********************************************************************************************
 
@@ -2870,15 +3430,13 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 		return;
 	}
 
-	geomMesh = m_geometry->getMesh(meshIndex);
-
-	DX8VertexBufferClass::AppendLockClass lockVtxBuffer(vbSlot->m_VB->m_DX8VertexBuffer,vbSlot->m_start,vertexCount);
+	RenderVertexBufferClass::AppendLockClass lockVtxBuffer(vbSlot->m_VB->m_renderVertexBuffer,vbSlot->m_start,vertexCount);
 	VertexFormatXYZ *vb = (VertexFormatXYZ*)lockVtxBuffer.Get_Vertex_Array();
 
 	if (vb == nullptr)
 		return;
 
-	DX8IndexBufferClass::AppendLockClass lockIdxBuffer(ibSlot->m_IB->m_DX8IndexBuffer,ibSlot->m_start,polygonCount*3);
+	RenderIndexBufferClass::AppendLockClass lockIdxBuffer(ibSlot->m_IB->m_renderIndexBuffer,ibSlot->m_start,polygonCount*3);
 	UnsignedShort *ib = (UnsignedShort*)lockIdxBuffer.Get_Index_Array();
 
 	if (ib == nullptr)
@@ -2895,14 +3453,14 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 
 	//Insert the first vertex and extrusion into strip.
 	// get edge point
-	geomMesh->GetVertex( silhouetteIndices[ 0 ], &edgeVertex2 );
+	const Vector3& ev=geomMesh->GetVertex( silhouetteIndices[ 0 ] );
 
 	// take one edge point and extrude away from the light
-	extrude2 = edgeVertex2 - *lightPosObject;
+	extrude2 = ev - *lightPosObject;
 	extrude2 *= shadowExtrudeDistance;
-	extrude2 += edgeVertex2;
+	extrude2 += ev;
 
-	setVertexXYZ(*vb++, edgeVertex2);
+	setVertexXYZ(*vb++, ev);
 	setVertexXYZ(*vb++, extrude2);
 
 	vertexCount=2;
@@ -2936,8 +3494,8 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			else
 			{
 				//add end of strip.  Finishes the last 2 polygons.
-				geomMesh->GetVertex( currentEdgeEnd, &edgeVertex2 );
-				setVertexXYZ(*vb++, edgeVertex2);
+				const Vector3& ev=geomMesh->GetVertex( currentEdgeEnd );
+				setVertexXYZ(*vb++, ev);
 
 				//
 				// add the polygon consisting of the two edge vertices and the
@@ -2950,9 +3508,9 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 				ib += 6;	//skip past 2 triangles just added.
 
 				// take the other edge point and extrude away from light
-				extrude2 = edgeVertex2 - *lightPosObject;
+				extrude2 = ev - *lightPosObject;
 				extrude2 *= shadowExtrudeDistance;
-				extrude2 += edgeVertex2;
+				extrude2 += ev;
 				// add the one new vertex
 				setVertexXYZ(*vb++, extrude2);
 
@@ -2969,11 +3527,11 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			}
 
 			//Start a new strip by adding first vertex and extrusion.
-			geomMesh->GetVertex( silhouetteIndices[ i+2 ], &edgeVertex2 );
+			const Vector3& evb=geomMesh->GetVertex( silhouetteIndices[ i+2 ] );
 			// take one edge point and extrude away from the light
-			extrude2 = edgeVertex2 - *lightPosObject;
+			extrude2 = evb - *lightPosObject;
 			extrude2 *= shadowExtrudeDistance;
-			extrude2 += edgeVertex2;
+			extrude2 += evb;
 
 			lastEdgeVertex2Index=vertexCount;
 			lastExtrude2Index=vertexCount + 1;
@@ -2981,7 +3539,7 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			stripStartIndex=silhouetteIndices[ i+2 ];
 			stripStartVertex=lastEdgeVertex2Index;
 
-			setVertexXYZ(*vb++, edgeVertex2);
+			setVertexXYZ(*vb++, evb);
 			setVertexXYZ(*vb++, extrude2);
 			vertexCount += 2;
 
@@ -2992,8 +3550,8 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 		{
 			//continue existing strip by adding extra vertex and extrusion
 
-			geomMesh->GetVertex( currentEdgeEnd, &edgeVertex2 );
-			setVertexXYZ(*vb++, edgeVertex2);
+			const Vector3& ev=geomMesh->GetVertex( currentEdgeEnd );
+			setVertexXYZ(*vb++, ev);
 			//
 			// add the polygon consisting of the two edge vertices and the
 			// first extruded point
@@ -3005,9 +3563,9 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			ib += 6;	//skip past 2 triangles just added
 
 			// take the other edge point and extrude away from light
-			extrude2 = edgeVertex2 - *lightPosObject;
+			extrude2 = ev - *lightPosObject;
 			extrude2 *= shadowExtrudeDistance;
-			extrude2 += edgeVertex2;
+			extrude2 += ev;
 
 			// add the one new vertex
 			setVertexXYZ(*vb++, extrude2);
@@ -3018,6 +3576,62 @@ void W3DVolumetricShadow::constructVolumeVB( Vector3 *lightPosObject,Real shadow
 			vertexCount += 2;
 			polygonCount += 2;
 		}
+	}
+
+	if (shouldUseClosedShadowVolume())
+	{
+		for (i = 0; i < geomMesh->GetNumPolygon(); ++i)
+		{
+			PolyNeighbor *polyNeighbor = geomMesh->GetPolyNeighbor(i);
+			if (polyNeighbor == nullptr || !BitIsSet(polyNeighbor->status, POLY_VISIBLE))
+				continue;
+
+			Short poly[3];
+			geomMesh->GetPolygonIndex(i, poly);
+			for (k = 0; k < 3; ++k)
+			{
+				const Vector3& v = geomMesh->GetVertex(poly[k]);
+				*vb++ = *(VertexFormatXYZ *)&v;
+				extrude2 = v - *lightPosObject;
+				extrude2 *= shadowExtrudeDistance;
+				extrude2 += v;
+				*vb++ = *(VertexFormatXYZ *)&extrude2;
+			}
+
+			if (BgfxFlipShadowVolumeCapWinding())
+			{
+				ib[0] = vertexCount;
+				ib[1] = vertexCount + 4;
+				ib[2] = vertexCount + 2;
+			}
+			else
+			{
+				ib[0] = vertexCount;
+				ib[1] = vertexCount + 2;
+				ib[2] = vertexCount + 4;
+			}
+			ib += 3;
+			polygonCount++;
+
+			if (BgfxFlipShadowVolumeCapWinding())
+			{
+				ib[0] = vertexCount + 1;
+				ib[1] = vertexCount + 3;
+				ib[2] = vertexCount + 5;
+			}
+			else
+			{
+				ib[0] = vertexCount + 5;
+				ib[1] = vertexCount + 3;
+				ib[2] = vertexCount + 1;
+			}
+			ib += 3;
+			polygonCount++;
+
+			vertexCount += 6;
+		}
+		shadowVolume->SetNumActivePolygon(polygonCount);
+		shadowVolume->SetNumActiveVertex(vertexCount);
 	}
 
 //	DEBUG_ASSERTLOG(polygonCount == vertexCount, ("WARNING***Shadow volume mesh not optimal: %s",m_geometry->Get_Name()));
@@ -3045,6 +3659,8 @@ Bool W3DVolumetricShadow::allocateShadowVolume( Int volumeIndex, Int meshIndex )
 	{
 		// poolify
 		shadowVolume = NEW Geometry;		// create the new geometry
+		if (m_useVerticalShadowProjection)
+			shadowVolume->SetFlags(shadowVolume->GetFlags() | SHADOW_DYNAMIC);
 		// we now have one more valid geometry volume
 		m_shadowVolumeCount[meshIndex]++;
 	}
@@ -3087,6 +3703,16 @@ Bool W3DVolumetricShadow::allocateShadowVolume( Int volumeIndex, Int meshIndex )
 	//is known.
 	if (shadowVolume->GetFlags() & SHADOW_DYNAMIC)
 	{
+		if (shouldUseClosedShadowVolume())
+		{
+			W3DShadowGeometryMesh *geomMesh = m_geometry != nullptr ? m_geometry->getMesh(meshIndex) : nullptr;
+			if (geomMesh != nullptr)
+			{
+				numPolygons += geomMesh->GetNumPolygon() * 2;
+				numVertices += geomMesh->GetNumPolygon() * 6;
+			}
+		}
+
 		//for dynamic shadow casters, we need to allocate the maximum amount of vertices that could ever be required.
 //		if (m_shadowVolumeVB[ volumeIndex ][meshIndex])
 //			TheW3DBufferManager->releaseSlot(m_shadowVolumeVB[ volumeIndex ][meshIndex]);
@@ -3244,15 +3870,7 @@ void W3DVolumetricShadow::resetSilhouette( Int meshIndex )
 // ============================================================================
 void W3DVolumetricShadowManager::renderStencilShadows()
 {
-	LPDIRECT3DDEVICE8 m_pDev=DX8Wrapper::_Get_D3D_Device8();
-
-	if (!m_pDev)
-		return;	//need device to render anything.
-
-	struct _TRANSLITVERTEX {
-	    D3DXVECTOR4 p;
-		DWORD color;   // diffuse color
-	} v[4];
+	LogVolumetricShadowPath("renderStencilShadows", nullptr, nullptr, nullptr, 0, nullptr);
 
 	Int xpos, ypos, width, height;
 
@@ -3260,51 +3878,21 @@ void W3DVolumetricShadowManager::renderStencilShadows()
 	width=TheTacticalView->getWidth();
 	height=TheTacticalView->getHeight();
 
-    v[0].p = D3DXVECTOR4( xpos+width, ypos+height, 0.0f, 1.0f );
-    v[1].p = D3DXVECTOR4( xpos+width, 0, 0.0f, 1.0f );
-    v[2].p = D3DXVECTOR4(  xpos, ypos+height, 0.0f, 1.0f );
-    v[3].p = D3DXVECTOR4(  xpos,  0, 0.0f, 1.0f );
-    v[0].color = TheW3DShadowManager->getShadowColor();
-    v[1].color = TheW3DShadowManager->getShadowColor();
-    v[2].color = TheW3DShadowManager->getShadowColor();
-    v[3].color = TheW3DShadowManager->getShadowColor();
+	Renderer::Apply_Stencil_Shadow_Darken(
+		TheW3DShadowManager->getShadowColor(),
+		~TheW3DShadowManager->getStencilShadowMask(),
+		0x1,
+		xpos,
+		ypos,
+		width,
+		height);
 
-	//draw polygons like this is very inefficient but for only 2 triangles, it's
-	//not worth bothering with index/vertex buffers.
-	m_pDev->SetVertexShader(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-
-	// Use alpha blending to draw the transparent shadow
-    m_pDev->SetRenderState( D3DRS_ALPHABLENDENABLE, TRUE );
-//  m_pDev->SetRenderState( D3DRS_SRCBLEND,  D3DBLEND_SRCALPHA );
-//  m_pDev->SetRenderState( D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA );
-		m_pDev->SetRenderState( D3DRS_SRCBLEND,  D3DBLEND_DESTCOLOR);
-		m_pDev->SetRenderState( D3DRS_DESTBLEND, D3DBLEND_ZERO );
-
-
-	// Set stencil states
-    m_pDev->SetRenderState( D3DRS_ZENABLE,          TRUE );
-		m_pDev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
-
-	// Only write where stencil val >= 1 (count indicates # of shadows that
-	// overlap that pixel)
-    m_pDev->SetRenderState( D3DRS_STENCILENABLE, TRUE );
-    m_pDev->SetRenderState( D3DRS_STENCILFUNC, D3DCMP_LESSEQUAL );	//reference value is less or equal to stencil
-    m_pDev->SetRenderState( D3DRS_STENCILPASS, D3DSTENCILOP_KEEP );
-	//Upper bits of stencil could be used for storing occluded models which are player colored.  So we mask out those
-	//pixels and only use the lower bits for shadow calculations.
-	m_pDev->SetRenderState( D3DRS_STENCILMASK,     ~TheW3DShadowManager->getStencilShadowMask());
-    m_pDev->SetRenderState( D3DRS_STENCILREF,      0x1 );
-
-
-	m_pDev->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_FLAT);
-
-	if (DX8Wrapper::_Is_Triangle_Draw_Enabled())
-		m_pDev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(_TRANSLITVERTEX));
-
-	m_pDev->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
-	m_pDev->SetRenderState( D3DRS_ALPHABLENDENABLE, FALSE );
+#if !defined(GGC_RENDER_BACKEND_BGFX)
+	Renderer::Set_Shade_Mode(RB_SHADE_GOURAUD);
+	Renderer::Set_Alpha_Blend_Enable(false);
 	// turn off the stencil buffer
-	m_pDev->SetRenderState( D3DRS_STENCILENABLE, FALSE );
+	Renderer::Set_Stencil_Enable(false);
+#endif
 
 }
 
@@ -3312,6 +3900,8 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 {
 	W3DVolumetricShadow *shadow;
 	Int numRenderedShadows = 0;
+	LogVolumetricShadowPath("renderShadows-begin", nullptr, nullptr, nullptr, 0,
+		forceStencilFill ? "forceStencilFill" : nullptr);
 
  	AABoxClass bbox;
 
@@ -3328,24 +3918,18 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
  	beY = bbox.Extent.Y;
  	beZ = bbox.Extent.Z;
 
-	if (m_shadowList && TheGlobalData->m_useShadowVolumes)
+	// TheSuperHackers @feature bobtista 15/06/2026 Suppress stencil volumes while the
+	// bgfx sun shadow map is active so the two systems do not double-darken.
+	if (m_shadowList && TheGlobalData->m_useShadowVolumes && !TheGlobalData->m_bgfxShadowMaps)
 	{
 
-		LPDIRECT3DDEVICE8 m_pDev=DX8Wrapper::_Get_D3D_Device8();
-
-		if (!m_pDev)
+		if (!Renderer::Is_Initialized() || Renderer::Is_Device_Lost())
 			return;	//need device to render anything.
 
-		//According to Nvidia there's a D3D bug that happens if you don't start with a
-		//new dynamic VB each frame - so we force a DISCARD by overflowing the counter.
-		nShadowIndicesInBuf = 0xffff;
-		nShadowVertsInBuf = 0xffff;
-
-		// TheSuperHackers @refactor bobtista 10/04/2026 the high-level Set_Material/Set_Shader/Set_Texture/Apply_Render_State_Changes
-		// calls below are routed through Renderer::. The raw m_pDev->SetRenderState
-		// and m_pDev->SetTextureStageState calls in the same function remain on the
-		// IDirect3DDevice8 device pointer because they belong to the deeply-coupled
-		// stencil-volume rendering inner loop.
+ 		//According to Nvidia there's a D3D bug that happens if you don't start with a
+ 		//new dynamic VB each frame - so we force a DISCARD by overflowing the counter.
+ 		nShadowIndicesInBuf = 0xffff;
+ 		nShadowVertsInBuf = 0xffff;
 
 		//Set W3D to some known state
 		VertexMaterialClass *vmat=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
@@ -3358,72 +3942,65 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		Renderer::Apply_Render_State_Changes();	//force update of view and projection matrices
 
 		// turn off z writing
-		m_pDev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-	  m_pDev->SetRenderState( D3DRS_ZENABLE,          TRUE );
-		m_pDev->SetRenderState(D3DRS_ZWRITEENABLE , FALSE);
-		m_pDev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-		m_pDev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+		Renderer::Set_Depth_Func(RB_CMP_LESS_EQUAL);
+	  Renderer::Set_Depth_Test_Enable(true);
+		Renderer::Set_Depth_Write_Enable(false);
+		Renderer::Set_Alpha_Test_Enable(false);
+		Renderer::Set_Fog_Enable(false);
 
 
 		// setup the TMU to default
-		m_pDev->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_FLAT);
-		m_pDev->SetRenderState(D3DRS_LIGHTING, FALSE);
-		m_pDev->SetTextureStageState( 0, D3DTSS_COLORARG1, D3DTA_TEXTURE );
-		m_pDev->SetTextureStageState( 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE );
-		m_pDev->SetTextureStageState( 0, D3DTSS_COLOROP,   D3DTOP_SELECTARG2);
-		m_pDev->SetTextureStageState( 0, D3DTSS_ALPHAOP,   D3DTOP_DISABLE );
-		m_pDev->SetTextureStageState( 0, D3DTSS_TEXCOORDINDEX, 0 );
-
-		m_pDev->SetTextureStageState( 1, D3DTSS_COLOROP,   D3DTOP_DISABLE);
-		m_pDev->SetTextureStageState( 1, D3DTSS_ALPHAOP,   D3DTOP_DISABLE );
-		m_pDev->SetTextureStageState( 1, D3DTSS_TEXCOORDINDEX, 1 );
-		m_pDev->SetTexture(0,nullptr);
-		m_pDev->SetTexture(1,nullptr);
+		Renderer::Set_Shade_Mode(RB_SHADE_FLAT);
+		Renderer::Set_Lighting_Enable(false);
+		Renderer::Configure_Shadow_Volume_Fill_Texture_Stages();
+		Renderer::Bind_Texture_Immediate(0, nullptr);
+		Renderer::Bind_Texture_Immediate(1, nullptr);
 
 		DWORD oldColorWriteEnable=0x12345678;
 
 	#ifdef SV_DEBUG
-		m_pDev->SetRenderState(D3DRS_ALPHABLENDENABLE , TRUE);
-		m_pDev->SetRenderState( D3DRS_STENCILENABLE, FALSE );
-		m_pDev->SetRenderState( D3DRS_SRCBLEND, /*D3DBLEND_DESTCOLOR*/D3DBLEND_ONE );
-		m_pDev->SetRenderState( D3DRS_DESTBLEND, D3DBLEND_ZERO );
-		m_pDev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+		Renderer::Set_Alpha_Blend_Enable(true);
+		Renderer::Set_Stencil_Enable(false);
+		Renderer::Set_Blend_Factors(RB_BLEND_ONE, RB_BLEND_ZERO);
+		Renderer::Set_Depth_Func(RB_CMP_LESS_EQUAL);
 	#else
 		//disable writes to color buffer
-		if (DX8Wrapper::Get_Current_Caps()->Get_DX8_Caps().PrimitiveMiscCaps & D3DPMISCCAPS_COLORWRITEENABLE)
+		if (Renderer::Supports_Color_Write_Mask())
 		{	oldColorWriteEnable = Renderer::Get_Color_Write_Mask();
 			Renderer::Set_Color_Write_Mask(0);
 		}
 		else
 		{
 			//device does not support disabling writes to color buffer so fake it through alpha blending
-			m_pDev->SetRenderState( D3DRS_SRCBLEND, D3DBLEND_ZERO );
-			m_pDev->SetRenderState( D3DRS_DESTBLEND, D3DBLEND_ONE );
-			m_pDev->SetRenderState(D3DRS_ALPHABLENDENABLE , TRUE);
+			Renderer::Set_Blend_Factors(RB_BLEND_ZERO, RB_BLEND_ONE);
+			Renderer::Set_Alpha_Blend_Enable(true);
 		}
-		m_pDev->SetRenderState( D3DRS_STENCILENABLE, TRUE );
+		Renderer::Set_Stencil_Enable(true);
 	#endif
-		//Any pixels with stencil already set to 128 contains a potential occluder.  If this pixels also has any of the player
-		//color stencil bits also set, it means that it's an occluded player color and we need to NOT render shadows here.  We
-		//do this determination by comparing the value in the combined bits against a value containing only a potential occluder.
-		//If the value of just the potential occluder bit is >= than the combined bits, then we know none of the player color
-		//bits were set and it's okay to render shadow.
+		// TheSuperHackers @refactor bobtista 15/04/2026 Route stencil + cull state through
+		// Renderer:: so the bgfx capture hooks observe the values the DX8 path applies.
 		if (TheW3DShadowManager->getStencilShadowMask() == 0x80808080)
-			m_pDev->SetRenderState( D3DRS_STENCILFUNC,     D3DCMP_NOTEQUAL );	//in this mode, MSB indicates occluded player pixels.
+			Renderer::Set_Stencil_Func(RB_CMP_NOT_EQUAL);
 		else
-			m_pDev->SetRenderState( D3DRS_STENCILFUNC,     D3DCMP_GREATEREQUAL );	//in this mode, multiple bits indicate occluded player pixels.
-		m_pDev->SetRenderState( D3DRS_STENCILREF,      0x80808080 );			//isolate MSB, it's used to indicate pixels containing potential occluders.
-		m_pDev->SetRenderState( D3DRS_STENCILMASK,     TheW3DShadowManager->getStencilShadowMask());	//isolate upper bits containing PotentialOccluderBit|PlayerColorBits
-		m_pDev->SetRenderState( D3DRS_STENCILWRITEMASK,0xffffffff );
-		m_pDev->SetRenderState( D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP );
-		m_pDev->SetRenderState( D3DRS_STENCILFAIL,  D3DSTENCILOP_KEEP );
-		m_pDev->SetRenderState( D3DRS_STENCILPASS,  D3DSTENCILOP_INCR );
+			Renderer::Set_Stencil_Func(RB_CMP_GREATER_EQUAL);
+		Renderer::Set_Stencil_Ref(0x80808080);
+		Renderer::Set_Stencil_Mask(TheW3DShadowManager->getStencilShadowMask());
+		Renderer::Set_Stencil_Write_Mask(0xffffffff);
+		const bool bgfxZFailVolumes = BgfxUseShadowVolumeZFail();
+		const bool bgfxSwapZFailOps = BgfxSwapShadowVolumeZFailOps();
+		Renderer::Set_Stencil_ZFail_Op(bgfxZFailVolumes
+			? (bgfxSwapZFailOps ? RB_STENCIL_OP_DECR : RB_STENCIL_OP_INCR)
+			: RB_STENCIL_OP_KEEP);
+		Renderer::Set_Stencil_Fail_Op(RB_STENCIL_OP_KEEP);
+		Renderer::Set_Stencil_Pass_Op(bgfxZFailVolumes
+			? RB_STENCIL_OP_KEEP
+			: (bgfxSwapZFailOps
+				? RB_STENCIL_OP_DECR_SAT
+				: (BgfxUseSaturatedShadowVolumeIncrement() ? RB_STENCIL_OP_INCR_SAT : RB_STENCIL_OP_INCR)));
 
-		m_pDev->SetVertexShader(SHADOW_DYNAMIC_VOLUME_FVF);
+		Renderer::Set_Vertex_Shader(SHADOW_DYNAMIC_VOLUME_FVF);
 
-		m_pDev->SetRenderState(D3DRS_CULLMODE,D3DCULL_CW);
-//		m_pDev->SetRenderState(D3DRS_ZBIAS,1);	///@todo: See if this helps or makes things worse.
-		//m_pDev->SetRenderState(D3DRS_FILLMODE,D3DFILL_WIREFRAME);
+		Renderer::Set_Cull_Mode(RB_CULL_CW);
 
 
 		lastActiveVertexBuffer=nullptr;	//reset
@@ -3454,7 +4031,7 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		}
 
 		// Set vertex format to that used by static shadow volumes
-		m_pDev->SetVertexShader(W3DBufferManager::getDX8Format(W3DBufferManager::VBM_FVF_XYZ));
+		Renderer::Set_Vertex_Shader(W3DBufferManager::getDX8Format(W3DBufferManager::VBM_FVF_XYZ));
 
 		//Empty queue of static shadow volumes to render.
 		W3DBufferManager::W3DVertexBuffer *nextVb;
@@ -3471,14 +4048,21 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		}
 
 		// change the stencil op to decrement
-		m_pDev->SetRenderState( D3DRS_STENCILPASS,  D3DSTENCILOP_DECRSAT);
+		Renderer::Set_Stencil_ZFail_Op(bgfxZFailVolumes
+			? (bgfxSwapZFailOps ? RB_STENCIL_OP_INCR : RB_STENCIL_OP_DECR)
+			: RB_STENCIL_OP_KEEP);
+		Renderer::Set_Stencil_Pass_Op(bgfxZFailVolumes
+			? RB_STENCIL_OP_KEEP
+			: (bgfxSwapZFailOps
+				? (BgfxUseSaturatedShadowVolumeIncrement() ? RB_STENCIL_OP_INCR_SAT : RB_STENCIL_OP_INCR)
+				: RB_STENCIL_OP_DECR_SAT));
 
 		//
 		// invert normals of shadow volumes so we can decrement in the
 		// stencil buffer and render
 		//
 
-		m_pDev->SetRenderState(D3DRS_CULLMODE,D3DCULL_CCW);
+		Renderer::Set_Cull_Mode(RB_CULL_CCW);
 
 		for (nextVb=TheW3DBufferManager->getNextVertexBuffer(nullptr,W3DBufferManager::VBM_FVF_XYZ);nextVb != nullptr; nextVb=TheW3DBufferManager->getNextVertexBuffer(nextVb,W3DBufferManager::VBM_FVF_XYZ))
 		{
@@ -3490,12 +4074,12 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 			}
 		}
 
-		m_pDev->SetVertexShader(SHADOW_DYNAMIC_VOLUME_FVF);
+		Renderer::Set_Vertex_Shader(SHADOW_DYNAMIC_VOLUME_FVF);
 		//flush any dynamic shadow volumes
 		shadowDynamicTask=m_dynamicShadowVolumesToRender;
 		while (shadowDynamicTask)
 		{
-			//dynamic shadow columes don't need to wait in queue since they
+			//dynamic shadow columns don't need to wait in queue since they
 			//all use the same vertex buffer.  Flush them ASAP.
 			shadowDynamicTask->m_parentShadow->RenderVolume(shadowDynamicTask->m_meshIndex,shadowDynamicTask->m_lightIndex);
 			shadowDynamicTask=(W3DVolumetricShadowRenderTask *)shadowDynamicTask->m_nextTask;
@@ -3507,13 +4091,12 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 			nextVb->m_renderTaskList=nullptr;
 		}
 
-		m_pDev->SetRenderState(D3DRS_CULLMODE,D3DCULL_CW);
-//		m_pDev->SetRenderState(D3DRS_ZBIAS,0);	///@todo: See if this helps or makes things worse.
-		//m_pDev->SetRenderState(D3DRS_FILLMODE,D3DFILL_SOLID);
+		Renderer::Set_Cull_Mode(RB_CULL_CW);
 
 
-		// oldColorWriteEnable is a captured DWORD bitmask; restore it through
-		// the mask variant instead of re-decoding individual channels.
+		// restore the captured DWORD mask via the new DWORD
+		// variant Set_Color_Write_Mask (the boolean Set_Color_Write_Enable
+		// would need to re-decode the bitmask).
 		if (oldColorWriteEnable != 0x12345678)
 			Renderer::Set_Color_Write_Mask(oldColorWriteEnable);
 
@@ -3524,10 +4107,12 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 ///@todo: Put this check back in after water is fixed so it doesn't require shadow rendering to fix alpha.
 //		if (numRenderedShadows)
 			renderStencilShadows();
+		LogVolumetricShadowPath("renderShadows-end", nullptr, nullptr, nullptr,
+			numRenderedShadows, "volumes");
 
-		m_pDev->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
-		m_pDev->SetRenderState(D3DRS_ALPHABLENDENABLE , FALSE);
-		m_pDev->SetRenderState(D3DRS_LIGHTING, FALSE);
+		Renderer::Set_Shade_Mode(RB_SHADE_GOURAUD);
+		Renderer::Set_Alpha_Blend_Enable(false);
+		Renderer::Set_Lighting_Enable(false);
 
 		Renderer::Invalidate_Cached_Render_States();
 	}
@@ -3537,7 +4122,7 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		//no shadows to render, but still need to fill stencil buffer
 		//for other effects.
 
-		// TheSuperHackers @refactor bobtista 10/04/2026 same pattern as the main shadow-render branch above.
+		// TheSuperHackers @refactor bobtista 10/04/2026 Same pattern as the main shadow-render branch above.
 
 		//Set W3D to some known state
 		VertexMaterialClass *vmat=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
@@ -3548,6 +4133,8 @@ void W3DVolumetricShadowManager::renderShadows( Bool forceStencilFill )
 		Renderer::Apply_Render_State_Changes();	//force update of view and projection matrices
 
 		renderStencilShadows();
+		LogVolumetricShadowPath("renderShadows-end", nullptr, nullptr, nullptr,
+			0, "forceStencilFill");
 
 		Renderer::Invalidate_Cached_Render_States();
 	}
@@ -3646,12 +4233,8 @@ W3DVolumetricShadowManager::~W3DVolumetricShadowManager()
 /** Releases all W3D/D3D assets before a reset.. */
 void W3DVolumetricShadowManager::ReleaseResources()
 {
-	if (shadowIndexBufferD3D)
-		shadowIndexBufferD3D->Release();
-	if (shadowVertexBufferD3D)
-		shadowVertexBufferD3D->Release();
-	shadowIndexBufferD3D=nullptr;
-	shadowVertexBufferD3D=nullptr;
+	REF_PTR_RELEASE(shadowIndexBuffer);
+	REF_PTR_RELEASE(shadowVertexBuffer);
 	if (TheW3DBufferManager)
 	{	TheW3DBufferManager->ReleaseResources();
 		invalidateCachedLightPositions();	//vertex buffers need to be refilled.
@@ -3663,32 +4246,14 @@ Bool W3DVolumetricShadowManager::ReAcquireResources()
 {
 	ReleaseResources();
 
-	LPDIRECT3DDEVICE8 m_pDev=DX8Wrapper::_Get_D3D_Device8();
-
-	DEBUG_ASSERTCRASH(m_pDev, ("Trying to ReAcquireResources on W3DVolumetricShadowManager without device"));
-
-	if (FAILED(m_pDev->CreateIndexBuffer
-	(
-		SHADOW_INDEX_SIZE*sizeof(WORD),
-		D3DUSAGE_WRITEONLY|D3DUSAGE_DYNAMIC,
-		D3DFMT_INDEX16,
-		D3DPOOL_DEFAULT,
-		&shadowIndexBufferD3D
-	)))
+	shadowIndexBuffer = NEW_REF(RenderIndexBufferClass, (ShadowDynamicIndexCapacity(), Render_Buffer_Usage_Dynamic<RenderIndexBufferClass>()));
+	if (shadowIndexBuffer == nullptr)
 		return FALSE;
 
-	if (shadowVertexBufferD3D == nullptr)
+	if (shadowVertexBuffer == nullptr)
 	{
-		// Create vertex buffer
-
-		if (FAILED(m_pDev->CreateVertexBuffer
-		(
-			SHADOW_VERTEX_SIZE*sizeof(SHADOW_DYNAMIC_VOLUME_VERTEX),
-			D3DUSAGE_WRITEONLY|D3DUSAGE_DYNAMIC,
-			0,
-			D3DPOOL_DEFAULT,
-			&shadowVertexBufferD3D
-		)))
+		shadowVertexBuffer = NEW_REF(RenderVertexBufferClass, (SHADOW_DYNAMIC_VOLUME_FVF, ShadowDynamicVertexCapacity(), Render_Buffer_Usage_Dynamic<RenderVertexBufferClass>()));
+		if (shadowVertexBuffer == nullptr)
 			return FALSE;
 	}
 
@@ -3725,8 +4290,20 @@ void W3DVolumetricShadowManager::reset()
 // ============================================================================
 W3DVolumetricShadow* W3DVolumetricShadowManager::addShadow(RenderObjClass *robj, Shadow::ShadowTypeInfo *shadowInfo, Drawable *draw)
 {
-	if (!Renderer::Has_Stencil() || !robj || !TheGlobalData->m_useShadowVolumes)
+	// TheSuperHackers @bugfix bobtista 05/06/2026 Guard Renderer::, which can be
+	// null before the backend exists or during a device-lost/reset window.
+	if (!Renderer::Is_Initialized() || !Renderer::Has_Stencil() || !robj || !TheGlobalData->m_useShadowVolumes)
+	{
+		LogVolumetricShadowPath("addShadow-skip", robj, draw, shadowInfo, 0,
+			"no-stencil-no-robj-or-disabled");
 		return nullptr;	//right now we require a stencil buffer
+	}
+	if (ShouldSkipBgfxStaticVolumeShadow(draw))
+	{
+		LogVolumetricShadowPath("addShadow-skip", robj, draw, shadowInfo, 0,
+			"bgfx-dynamic-volume-only");
+		return nullptr;
+	}
 
 	W3DShadowGeometry *sg=nullptr;
 	if (!robj)
@@ -3735,7 +4312,11 @@ W3DVolumetricShadow* W3DVolumetricShadowManager::addShadow(RenderObjClass *robj,
 	const char *name=robj->Get_Name();
 
 	if (!name)
+	{
+		LogVolumetricShadowPath("addShadow-skip", robj, draw, shadowInfo, 0,
+			"no-render-object-name");
 		return nullptr;
+	}
 
 	sg=m_W3DShadowGeometryManager->Get_Geom(name);
 
@@ -3746,17 +4327,31 @@ W3DVolumetricShadow* W3DVolumetricShadowManager::addShadow(RenderObjClass *robj,
 		//try loading again
 		sg=m_W3DShadowGeometryManager->Get_Geom(name);
 		if (sg==nullptr)
+		{
+			LogVolumetricShadowPath("addShadow-skip", robj, draw, shadowInfo, 0,
+				"missing-shadow-geometry");
 			return nullptr;	//could not create the shadow geometry
+		}
 	}
 
 	W3DVolumetricShadow *shadow = NEW W3DVolumetricShadow;	// poolify
 
 	// sanity
 	if( shadow == nullptr )
+	{
+		LogVolumetricShadowPath("addShadow-skip", robj, draw, shadowInfo, 0,
+			"allocation-failed");
 		return nullptr;
+	}
 
 	shadow->setRenderObject(robj);
 	shadow->SetGeometry(sg);
+#if defined(GGC_BGFX_RENDERER_METAL)
+	const ThingTemplate *tmplate = draw != nullptr ? draw->getTemplate() : nullptr;
+	shadow->setUseVerticalShadowProjection(tmplate != nullptr
+		&& (tmplate->isKindOf(KINDOF_AIRCRAFT)
+			|| tmplate->isKindOf(KINDOF_DRONE)));
+#endif
  	SphereClass sphere;
  	robj->Get_Obj_Space_Bounding_Sphere(sphere);
  	shadow->setRenderObjExtent(sphere.Radius*MAX_SHADOW_LENGTH_SCALE_FACTOR);
@@ -3775,6 +4370,7 @@ W3DVolumetricShadow* W3DVolumetricShadowManager::addShadow(RenderObjClass *robj,
 	// add to our shadow list through the shadow next links
 	shadow->m_next = m_shadowList;
 	m_shadowList = shadow;
+	LogVolumetricShadowPath("addShadow", robj, draw, shadowInfo, 0, nullptr);
 	return shadow;
 }
 

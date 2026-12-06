@@ -54,6 +54,8 @@ set(WW3D2_SRC
     #dx8polygonrenderer.h
 #    dx8renderer.cpp
 #    dx8renderer.h
+#    dx8rendererdebugger.cpp
+#    dx8rendererdebugger.h
     #dx8texman.cpp
     #dx8texman.h
 #    dx8vertexbuffer.cpp
@@ -100,6 +102,8 @@ set(WW3D2_SRC
     lightenvironment.h
     #line3d.cpp
     #line3d.h
+    linegrp.cpp
+    linegrp.h
 #    mapper.cpp
 #    mapper.h
     #matinfo.cpp
@@ -174,6 +178,7 @@ set(WW3D2_SRC
 #    shader.h
     #shattersystem.cpp
     #shattersystem.h
+#    shdlib.h
     #snappts.cpp
     #snapPts.h
 #    sortingrenderer.cpp
@@ -243,7 +248,13 @@ target_compile_definitions(g_ww3d2 PRIVATE
 
 target_precompile_headers(g_ww3d2 PRIVATE
     [["Precompiled/BasePrecomp.h"]] # Must be first
-    [["dx8wrapper.h"]]
+)
+
+if(NOT GGC_RENDER_BACKEND STREQUAL "bgfx")
+    target_precompile_headers(g_ww3d2 PRIVATE [["dx8wrapper.h"]])
+endif()
+
+target_precompile_headers(g_ww3d2 PRIVATE
     [["WWLib/always.h"]]
     [["Utility/STLUtils.h"]]
     [["WWLib/win.h"]]

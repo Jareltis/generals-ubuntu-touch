@@ -320,6 +320,8 @@ if(GGC_RENDER_BACKEND STREQUAL "bgfx")
     # z_ww3d2 inherit the include directory and build order dependency.
     ggc_compile_bgfx_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/vs_passthrough.sc)
     ggc_compile_bgfx_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/fs_passthrough.sc)
+    # TheSuperHackers @feature ubuntu-touch 05/12/2026 Present rotation pass (portrait phones).
+    ggc_compile_bgfx_shader(${CMAKE_CURRENT_SOURCE_DIR}/shaders/vs_present_rotate.sc)
     # TheSuperHackers @refactor bobtista 12/04/2026 Uber shader pair.
     # A single program handles all TSS combinations via uniforms; replaces
     # the earlier per-preset shader pairs.

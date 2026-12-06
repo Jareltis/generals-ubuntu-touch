@@ -1,5 +1,12 @@
-# Security Policy
+# Security
 
-## Reporting a Vulnerability
+This is a personal project without security support and without a process for reporting
+vulnerabilities.
 
-If you have been informed of or discovered a security vulnerability, exploit or other flaw, please contact a developer of TheSuperHackers to report it privately. Public channels on Discord or the GitHub should be avoided, as the exploit may be taken from a public post and used before it can be patched. The best method is to contact xezon on discord. He can be reached in the [Community Outpost Discord](https://discord.gg/WzxQDZersE).
+Worth knowing before installing the port: the package runs unconfined on the phone (AppArmor template
+`unconfined`, see [ubuntu-touch/README.md](ubuntu-touch/README.md)), and LAN play trusts the other
+players on the local network, as the original game does.
+
+Vulnerabilities in the engine code that this port shares with the GeneralsGameCode project can be
+reported to that project as its security policy describes:
+https://github.com/TheSuperHackers/GeneralsGameCode/blob/main/SECURITY.md

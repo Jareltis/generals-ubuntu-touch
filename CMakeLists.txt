@@ -110,6 +110,20 @@ if(RTS_BUILD_OPTION_BENCHMARKS)
     include(cmake/googlebenchmark.cmake)
 endif()
 
+# TheSuperHackers @build ubuntu-touch 05/12/2026 The game code was written for x86, where plain
+# char is signed. ARM defaults to unsigned char, so keep x86 semantics for the game sources (the
+# fetched third-party libraries above are unaffected). Same fix as the cc_generals_arm port.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|arm)" AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+    add_compile_options(-fsigned-char)
+endif()
+
+# The game libraries reference each other in a cycle; GNU ld resolves static libraries in one
+# pass, so let it rescan the whole library list until every symbol is found.
+if(UNIX AND NOT APPLE AND NOT CMAKE_CXX_COMPILER_LINKER_ID MATCHES "LLD|MOLD")
+    set(CMAKE_CXX_LINK_EXECUTABLE
+        "<CMAKE_CXX_COMPILER> <FLAGS> <CMAKE_CXX_LINK_FLAGS> <LINK_FLAGS> <OBJECTS> -o <TARGET> -Wl,--start-group <LINK_LIBRARIES> -Wl,--end-group")
+endif()
+
 add_subdirectory(Dependencies)
 
 add_subdirectory(resources)

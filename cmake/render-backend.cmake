@@ -68,20 +68,25 @@ if(GGC_RENDER_BACKEND STREQUAL "bgfx")
             set(GGC_BGFX_RENDERER "dx11" CACHE STRING "bgfx renderer for GGC_RENDER_BACKEND=bgfx")
         endif()
     endif()
-    set_property(CACHE GGC_BGFX_RENDERER PROPERTY STRINGS dx11 metal vulkan)
+    # TheSuperHackers @feature ubuntu-touch 05/12/2026 "gles" targets OpenGL ES 3.x for
+    # Linux phones whose GPU is only reachable through EGL/GLES (libhybris on Ubuntu Touch).
+    set_property(CACHE GGC_BGFX_RENDERER PROPERTY STRINGS dx11 metal vulkan gles)
 
     if(NOT GGC_BGFX_RENDERER STREQUAL "dx11" AND
        NOT GGC_BGFX_RENDERER STREQUAL "metal" AND
-       NOT GGC_BGFX_RENDERER STREQUAL "vulkan")
+       NOT GGC_BGFX_RENDERER STREQUAL "vulkan" AND
+       NOT GGC_BGFX_RENDERER STREQUAL "gles")
         message(FATAL_ERROR
             "Invalid GGC_BGFX_RENDERER: '${GGC_BGFX_RENDERER}'. "
-            "Must be one of: dx11, metal, vulkan.")
+            "Must be one of: dx11, metal, vulkan, gles.")
     endif()
 
     if(GGC_BGFX_RENDERER STREQUAL "metal")
         add_compile_definitions(GGC_BGFX_RENDERER_METAL=1)
     elseif(GGC_BGFX_RENDERER STREQUAL "vulkan")
         add_compile_definitions(GGC_BGFX_RENDERER_VULKAN=1)
+    elseif(GGC_BGFX_RENDERER STREQUAL "gles")
+        add_compile_definitions(GGC_BGFX_RENDERER_GLES=1)
     else()
         add_compile_definitions(GGC_BGFX_RENDERER_DX11=1)
     endif()

@@ -43,6 +43,7 @@
 #include "WW3D2/w3derr.h"
 #include "WW3D2/proxy.h"
 
+
 class DistLODClass;
 class HModelClass;
 class HLodDefClass;

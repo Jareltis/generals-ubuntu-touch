@@ -2808,7 +2808,13 @@ void PartitionManager::update()
 #endif
 		TheContactList = nullptr;
 
-		processPendingUndoShroudRevealQueue();
+		// TheSuperHackers @bugfix bobtista 15/08/2026 Leave the restored queue alone while a save is
+		// loading. The post process load runs one extra update that the save side never ran, and
+		// draining here retires shroud reveals a frame earlier than the saved game would have.
+		if( TheGameState == nullptr || TheGameState->isInLoadGame() == FALSE )
+		{
+			processPendingUndoShroudRevealQueue();
+		}
 	}
 
 #if defined(RTS_DEBUG)
@@ -4117,6 +4123,14 @@ void PartitionManager::undoShroudReveal(Real centerX, Real centerY, Real radius,
 //-----------------------------------------------------------------------------
 void PartitionManager::queueUndoShroudReveal(Real centerX, Real centerY, Real radius, PlayerMaskType playerMask)
 {
+	// TheSuperHackers @bugfix ubuntu-touch 05/12/2026 As in Zero Hour: nothing is undone while a save
+	// is loading, the saved cells and the saved queue already hold the state to continue from.
+	if ((TheGameLogic != nullptr && TheGameLogic->isLoadingSave())
+		|| (TheGameState != nullptr && TheGameState->isInLoadGame()))
+	{
+		return;
+	}
+
 	UnsignedInt now = TheGameLogic->getFrame();
 	SightingInfo *newInfo = newInstance(SightingInfo);
 

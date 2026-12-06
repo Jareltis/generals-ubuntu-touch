@@ -78,6 +78,17 @@ WindowMsgHandledType LeftHUDInput( GameWindow *window, UnsignedInt msg,
 	if( TheMouse->getMouseStatus()->middleState == MBS_Down )
 		return MSG_IGNORED;
 
+	// TheSuperHackers @feature ubuntu-touch 05/12/2026 On a touchscreen the radar is first of all the
+	// way to get around the map: a tap moves the view there and a finger dragged over the radar
+	// takes the view along, also with units selected (with a mouse that left click orders them to
+	// move, and looking is on the right button). The order moves to the right click, i.e. a long
+	// press or a two-finger tap. A command that is waiting for a target (special power, attack
+	// move) still takes the tap.
+	static Bool touchScrub = FALSE;	// the finger went down on the radar and is still down
+	const Bool touchDriven = TheMouse->isTouchDriven();
+	if( TheMouse->getMouseStatus()->leftState != MBS_Down )
+		touchScrub = FALSE;
+
 	switch( msg )
 	{
 
@@ -215,6 +226,30 @@ WindowMsgHandledType LeftHUDInput( GameWindow *window, UnsignedInt msg,
 		}
 
 		// ------------------------------------------------------------------------
+		case GWM_LEFT_DRAG:
+		{
+			// While the button is held the window that took the press gets the pointer as drag messages
+			// (not as GWM_MOUSE_POS), also after the pointer has left it. On a touchscreen that is a finger
+			// dragged over the radar: the view goes along for as long as the finger is over the map.
+			if( !touchDriven || !touchScrub )
+				return MSG_IGNORED;
+
+			ICoord2D mouse;
+			mouse.x = mData1 & 0xFFFF;
+			mouse.y = mData1 >> 16;
+			ICoord2D screenPos;
+			window->winGetScreenPosition( &screenPos.x, &screenPos.y );
+			mouse.x -= screenPos.x;
+			mouse.y -= screenPos.y;
+
+			ICoord2D radar;
+			Coord3D scrubWorld;
+			if( TheRadar->localPixelToRadar( &mouse, &radar ) && TheRadar->radarToWorld( &radar, &scrubWorld ) )
+				TheTacticalView->userLookAt( &scrubWorld );
+			return MSG_HANDLED;
+		}
+
+		// ------------------------------------------------------------------------
 		case GWM_RIGHT_UP:// Here to eat
 		case GWM_LEFT_UP:// Here to eat
 			break;
@@ -258,8 +293,22 @@ WindowMsgHandledType LeftHUDInput( GameWindow *window, UnsignedInt msg,
 
 				const DrawableList *drawableList = TheInGameUI->getAllSelectedLocalDrawables(); // locally-owned only
 
+				if( touchDriven )
+				{
+					const CommandButton *armed = TheInGameUI->getGUICommand();
+					const Bool waitsForTarget = armed &&
+						( armed->getCommandType() == GUI_COMMAND_ATTACK_MOVE ||
+							( (armed->getCommandType() == GUI_COMMAND_SPECIAL_POWER || armed->getCommandType() == GUI_COMMAND_SPECIAL_POWER_FROM_SHORTCUT) &&
+								BitIsSet( armed->getOptions(), NEED_TARGET_POS ) ) );
+					if( drawableList->empty() || (msg == GWM_LEFT_DOWN && !waitsForTarget) )
+					{
+						TheTacticalView->userLookAt( &world );
+						touchScrub = (msg == GWM_LEFT_DOWN);
+						break;
+					}
+				}
 				// see if the user wants to move the tactical view
-				if (	drawableList->empty() ||
+				else if (	drawableList->empty() ||
 					(! TheGlobalData->m_useAlternateMouse && msg == GWM_RIGHT_DOWN) ||
 					(TheGlobalData->m_useAlternateMouse && msg == GWM_LEFT_DOWN)	)
 				{

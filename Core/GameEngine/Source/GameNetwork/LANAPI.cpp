@@ -40,6 +40,113 @@
 
 static const UnsignedShort lobbyPort = 8086; ///< This is the UDP port used by all LANAPI communication
 
+// TheSuperHackers @feature ubuntu-touch 05/12/2026 The LAN lobby over a link that does not carry our
+// broadcasts.
+//
+// Everything in the lobby is a broadcast. Under WSL with mirrored networking (the way to play this
+// port on a Windows PC against a phone) broadcasts from the network arrive, but the ones sent from
+// inside WSL never leave the PC: the PC sees the phone, the phone never sees the PC. So the addresses
+// we hear lobby traffic from are remembered, and where broadcasts are known not to get out each one is
+// also sent to those addresses one by one. A receiver that does get both copies drops the second:
+// identical messages from one sender within a quarter of a second are the same message.
+//
+//   GGC_LAN_UNICAST=1 / 0   force the extra copies on or off (default: on under WSL only)
+namespace
+{
+	const UnsignedInt kLanPeerTimeoutMs = 120 * 1000;	// a peer that has been silent this long is gone
+	const UnsignedInt kLanDuplicateWindowMs = 250;
+
+	struct LanPeer
+	{
+		UnsignedInt ip;
+		UnsignedInt lastHeardMs;
+	};
+	LanPeer s_lanPeers[16];
+	Int s_lanPeerCount = 0;
+
+	struct LanRecentMessage
+	{
+		UnsignedInt ip;
+		UnsignedInt hash;
+		UnsignedInt timeMs;
+	};
+	LanRecentMessage s_lanRecent[32];
+	Int s_lanRecentNext = 0;
+
+	Bool mirrorLanBroadcasts()
+	{
+		static Int s_mirror = -1;
+		if (s_mirror < 0)
+		{
+			s_mirror = 0;
+#ifndef _WIN32
+			const char *forced = getenv("GGC_LAN_UNICAST");
+			if (forced != nullptr && forced[0] != '\0')
+			{
+				s_mirror = (forced[0] != '0') ? 1 : 0;
+			}
+			else if (FILE *version = fopen("/proc/version", "r"))
+			{
+				char line[256] = "";
+				if (fgets(line, sizeof(line), version) != nullptr && (strstr(line, "microsoft") != nullptr || strstr(line, "Microsoft") != nullptr))
+				{
+					s_mirror = 1;
+				}
+				fclose(version);
+			}
+			if (s_mirror)
+			{
+				fprintf(stderr, "[ggc] lan: lobby broadcasts are also sent to each known peer directly\n");
+			}
+#endif
+		}
+		return s_mirror != 0;
+	}
+
+	void rememberLanPeer(UnsignedInt ip, UnsignedInt nowMs)
+	{
+		Int oldest = 0;
+		for (Int i = 0; i < s_lanPeerCount; ++i)
+		{
+			if (s_lanPeers[i].ip == ip)
+			{
+				s_lanPeers[i].lastHeardMs = nowMs;
+				return;
+			}
+			if (s_lanPeers[i].lastHeardMs < s_lanPeers[oldest].lastHeardMs)
+			{
+				oldest = i;
+			}
+		}
+		const Int slot = (s_lanPeerCount < (Int)ARRAY_SIZE(s_lanPeers)) ? s_lanPeerCount++ : oldest;
+		s_lanPeers[slot].ip = ip;
+		s_lanPeers[slot].lastHeardMs = nowMs;
+	}
+
+	Bool isDuplicateLanMessage(UnsignedInt ip, const unsigned char *data, Int length, UnsignedInt nowMs)
+	{
+		UnsignedInt hash = 2166136261u;	// FNV-1a
+		for (Int i = 0; i < length; ++i)
+		{
+			hash = (hash ^ data[i]) * 16777619u;
+		}
+		for (Int i = 0; i < (Int)ARRAY_SIZE(s_lanRecent); ++i)
+		{
+			const LanRecentMessage &recent = s_lanRecent[i];
+			if (recent.ip == ip && recent.hash == hash && recent.timeMs != 0 && nowMs - recent.timeMs <= kLanDuplicateWindowMs)
+			{
+				return TRUE;
+			}
+		}
+		LanRecentMessage &entry = s_lanRecent[s_lanRecentNext];
+		s_lanRecentNext = (s_lanRecentNext + 1) % (Int)ARRAY_SIZE(s_lanRecent);
+		entry.ip = ip;
+		entry.hash = hash;
+		entry.timeMs = (nowMs != 0) ? nowMs : 1;
+		return FALSE;
+	}
+}
+
 AsciiString GetMessageTypeString(UnsignedInt type);
 
 const UnsignedInt LANAPI::s_resendDelta = 10 * 1000;	///< This is how often we announce ourselves to the world
@@ -215,6 +322,18 @@ void LANAPI::sendMessage(LANMessage *msg, UnsignedInt ip /* = 0 */)
 		DEBUG_LOG(("LANAPI::sendMessage - broadcast type=%d to %d.%d.%d.%d:%d len=%d",
 			(int)msg->messageType, PRINTF_IP_AS_4_INTS(m_broadcastAddr), (int)lobbyPort, (int)sizeof(LANMessage)));
 		m_transport->queueSend(m_broadcastAddr, lobbyPort, (unsigned char *)msg, sizeof(LANMessage) /*, 0, 0 */);
+		if (mirrorLanBroadcasts())
+		{
+			// our broadcasts do not get out: every peer we have heard from lately gets its own copy
+			const UnsignedInt nowMs = timeGetTime();
+			for (Int i = 0; i < s_lanPeerCount; ++i)
+			{
+				if (nowMs - s_lanPeers[i].lastHeardMs <= kLanPeerTimeoutMs)
+				{
+					m_transport->queueSend(s_lanPeers[i].ip, lobbyPort, (unsigned char *)msg, sizeof(LANMessage));
+				}
+			}
+		}
 	}
 }
 
@@ -362,6 +481,16 @@ void LANAPI::update()
 			// Process the new message
 			UnsignedInt senderIP = m_transport->m_inBuffer[i].addr;
 			if (senderIP == m_localIP)
+			{
+				m_transport->m_inBuffer[i].length = 0;
+				continue;
+			}
+
+			// see mirrorLanBroadcasts: remember who is out there, and take a message that came both as a
+			// broadcast and as a direct copy only once
+			const UnsignedInt heardMs = timeGetTime();
+			rememberLanPeer(senderIP, heardMs);
+			if (isDuplicateLanMessage(senderIP, (const unsigned char *)m_transport->m_inBuffer[i].data, m_transport->m_inBuffer[i].length, heardMs))
 			{
 				m_transport->m_inBuffer[i].length = 0;
 				continue;

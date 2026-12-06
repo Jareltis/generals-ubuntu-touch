@@ -13,9 +13,19 @@
 # FetchContent_MakeAvailable so bgfx.cmake picks them up at configure time.
 set(BGFX_BUILD_EXAMPLES       OFF CACHE BOOL "" FORCE)
 set(BGFX_BUILD_TESTS          OFF CACHE BOOL "" FORCE)
+# TheSuperHackers @build ubuntu-touch 05/12/2026 When cross-compiling, shaderc must run on
+# the build host, so a host build of it can be supplied through GGC_HOST_SHADERC and the
+# target-architecture tools are skipped (they could not be executed during the build anyway).
+set(GGC_HOST_SHADERC "" CACHE FILEPATH "Host shaderc executable to use instead of building one (cross builds)")
+if(GGC_HOST_SHADERC)
+    set(BGFX_BUILD_TOOLS          OFF CACHE BOOL "" FORCE)
+    set(BGFX_BUILD_TOOLS_BIN2C    OFF CACHE BOOL "" FORCE)
+    set(BGFX_BUILD_TOOLS_SHADER   OFF CACHE BOOL "" FORCE)
+else()
 set(BGFX_BUILD_TOOLS          ON  CACHE BOOL "" FORCE)  # shaderc is mandatory
 set(BGFX_BUILD_TOOLS_BIN2C    ON  CACHE BOOL "" FORCE)
 set(BGFX_BUILD_TOOLS_SHADER   ON  CACHE BOOL "" FORCE)
+endif()
 set(BGFX_BUILD_TOOLS_GEOMETRY OFF CACHE BOOL "" FORCE)
 set(BGFX_BUILD_TOOLS_TEXTURE  OFF CACHE BOOL "" FORCE)
 set(BGFX_INSTALL              OFF CACHE BOOL "" FORCE)
@@ -45,6 +55,18 @@ FetchContent_Declare(
 )
 
 FetchContent_MakeAvailable(bgfx_cmake)
+
+# TheSuperHackers @feature ubuntu-touch 05/12/2026 OpenGL ES renderer. bgfx can only build
+# one of its GL flavours at a time, so the "gles" target swaps desktop GL (and Vulkan, which
+# such devices don't expose to Linux programs) for the OpenGL ES 3.0 renderer, created
+# through EGL (Wayland on Linux).
+if(GGC_BGFX_RENDERER STREQUAL "gles")
+    target_compile_definitions(bgfx PRIVATE
+        BGFX_CONFIG_RENDERER_OPENGL=0
+        BGFX_CONFIG_RENDERER_OPENGLES=30
+        BGFX_CONFIG_RENDERER_VULKAN=0
+        BGFX_CONFIG_RENDERER_WEBGPU=0)
+endif()
 
 # IDE organization.
 foreach(_t bgfx bx bimg shaderc bimg_decode bimg_encode)
@@ -109,9 +131,15 @@ function(ggc_bgfx_shaders_init)
 endfunction()
 
 function(ggc_compile_bgfx_shader source_sc)
-    if(NOT TARGET shaderc)
+    if(GGC_HOST_SHADERC)
+        set(_shaderc_exe "${GGC_HOST_SHADERC}")
+        set(_shaderc_dep "")
+    elseif(NOT TARGET shaderc)
         message(FATAL_ERROR "ggc_compile_bgfx_shader: shaderc target not available. "
                             "Ensure BGFX_BUILD_TOOLS_SHADER=ON and bgfx.cmake is included.")
+    else()
+        set(_shaderc_exe "$<TARGET_FILE:shaderc>")
+        set(_shaderc_dep shaderc)
     endif()
 
     cmake_parse_arguments(_ggc_sc "" "NAME;DEFINES" "" ${ARGN})
@@ -155,6 +183,11 @@ function(ggc_compile_bgfx_shader source_sc)
         set(_shader_suffix "spirv")
         set(_shader_platform "linux")
         set(_shader_profile "spirv")
+    elseif(GGC_BGFX_RENDERER STREQUAL "gles")
+        # ESSL 3.00 matches the OpenGL ES 3.0 context bgfx asks EGL for.
+        set(_shader_suffix "essl")
+        set(_shader_platform "android")
+        set(_shader_profile "300_es")
     else()
         set(_shader_suffix "dx11")
         set(_shader_platform "windows")
@@ -167,7 +200,7 @@ function(ggc_compile_bgfx_shader source_sc)
 
     add_custom_command(
         OUTPUT "${_out_header}"
-        COMMAND "$<TARGET_FILE:shaderc>"
+        COMMAND "${_shaderc_exe}"
             -f "${_sc_abs}"
             -o "${_out_header}"
             --bin2c "${_varname}"
@@ -178,7 +211,7 @@ function(ggc_compile_bgfx_shader source_sc)
             --varyingdef "${_varying_def}"
             ${_define_args}
             -O 3
-        DEPENDS "${_sc_abs}" "${_varying_def}" shaderc
+        DEPENDS "${_sc_abs}" "${_varying_def}" ${_shaderc_dep}
         COMMENT "Compiling bgfx shader ${_sc_name}"
         VERBATIM
     )

@@ -168,6 +168,25 @@ set(GAMEENGINEDEVICE_SRC
 #    Source/Win32Device/GameClient/Win32Mouse.cpp
 )
 
+# TheSuperHackers @build ubuntu-touch 05/12/2026 SDL3 platform layer for the base game, ported from
+# the Zero Hour SDL3/bgfx build (GeneralsMD/Code/GameEngineDevice).
+if(SAGE_USE_SDL3)
+    list(APPEND GAMEENGINEDEVICE_SRC
+        Include/SDL3GameEngine.h
+        Include/SDL3Device/GameClient/SDL3Keyboard.h
+        Include/SDL3Device/GameClient/SDL3Mouse.h
+        Include/SDL3Device/GameClient/SDL3TouchControls.h
+        Include/SDL3Device/GameClient/SDL3CpuAffinity.h
+        Include/SDL3Device/GameClient/SDL3ScreenKeyboard.h
+        Source/SDL3Device/GameClient/SDL3CpuAffinity.cpp
+        Source/SDL3Device/GameClient/SDL3ScreenKeyboard.cpp
+        Source/SDL3GameEngine.cpp
+        Source/SDL3Device/GameClient/SDL3Keyboard.cpp
+        Source/SDL3Device/GameClient/SDL3Mouse.cpp
+        Source/SDL3Device/GameClient/SDL3TouchControls.cpp
+    )
+endif()
+
 add_library(g_gameenginedevice STATIC)
 set_target_properties(g_gameenginedevice PROPERTIES OUTPUT_NAME gameenginedevice)
 
@@ -177,13 +196,21 @@ target_include_directories(g_gameenginedevice PUBLIC
     Include
 )
 
+# Force the win32 compat shims to the front of the include path on non-Windows hosts so the stub
+# <dinput.h> wins over the dx8 SDK one (same as Zero Hour).
+if(NOT WIN32)
+    target_include_directories(g_gameenginedevice BEFORE PRIVATE
+        ${CMAKE_SOURCE_DIR}/Core/Libraries/Source/WWVegas/compat/win32_shims
+    )
+endif()
+
 target_precompile_headers(g_gameenginedevice PRIVATE
     [["Precompiled/BasePrecomp.h"]] # Must be first
+    <windows.h>
     [["Common/STLTypedefs.h"]]
     [["Common/SubsystemInterface.h"]]
     [["WWLib/INI.h"]]
     [["WWLib/WWCommon.h"]]
-    <windows.h>
 )
 
 target_link_libraries(g_gameenginedevice PRIVATE
@@ -196,3 +223,12 @@ target_link_libraries(g_gameenginedevice PUBLIC
     corei_gameenginedevice_public
     g_gameengine
 )
+
+# GameEngine calls back into GameEngineDevice; declare the cycle so GNU ld sees both archives again.
+if(UNIX AND NOT APPLE)
+    target_link_libraries(g_gameengine INTERFACE g_gameenginedevice)
+endif()
+
+if(SAGE_USE_SDL3)
+    target_link_libraries(g_gameenginedevice PUBLIC sdl3lib)
+endif()

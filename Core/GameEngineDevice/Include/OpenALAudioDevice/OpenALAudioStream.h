@@ -59,6 +59,11 @@ public:
 
     void setVolume(float vol) { alSourcef(m_source, AL_GAIN, vol); }
 
+    // TheSuperHackers @bugfix ubuntu-touch 06/12/2026 A held stream takes audio but does not start
+    // playing it by itself; play() starts it. A movie holds its audio until its first picture is on
+    // the screen. reset() releases the hold.
+    void setHold(bool hold) { m_hold = hold; }
+
 protected:
     // TheSuperHackers @bugfix bobtista 03/08/2026 Audio that arrived while the buffer queue was
     // full, held until a buffer frees up instead of being discarded.
@@ -80,6 +85,7 @@ protected:
     unsigned int m_current_buffer_idx = 0;
     bool m_reachedEof = false;
     bool m_stopRequested = false;
+    bool m_hold = false;
     // TheSuperHackers @bugfix bobtista 16/07/2026 A stopped source reports every queued buffer as
     // processed, including buffers queued after it stopped that never played. Count the buffers
     // queued while the source was not playing so an underrun recovery can drop exactly the played

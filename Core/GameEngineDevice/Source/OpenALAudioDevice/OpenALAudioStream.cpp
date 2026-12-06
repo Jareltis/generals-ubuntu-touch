@@ -225,7 +225,7 @@ void OpenALAudioStream::update()
     // drains to an empty queue and stays stopped for release (the machine-gun loop stays fixed).
     alGetSourcei(m_source, AL_SOURCE_STATE, &sourceState);
     alGetSourcei(m_source, AL_BUFFERS_QUEUED, &num_queued);
-    if ((sourceState == AL_STOPPED || sourceState == AL_INITIAL) && num_queued > 0) {
+    if (!m_hold && (sourceState == AL_STOPPED || sourceState == AL_INITIAL) && num_queued > 0) {
         play();
     }
 }
@@ -252,6 +252,7 @@ void OpenALAudioStream::reset()
     m_current_buffer_idx = 0;
     m_reachedEof = false;
     m_stopRequested = false;
+    m_hold = false;
     m_buffersQueuedWhileNotPlaying = 0;
 }
 

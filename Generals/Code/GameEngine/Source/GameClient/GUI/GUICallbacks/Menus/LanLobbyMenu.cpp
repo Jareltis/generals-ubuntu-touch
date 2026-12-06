@@ -434,7 +434,9 @@ void LanLobbyMenuInit( WindowLayout *layout, void *userData )
 		}
 
 		IPSource = L"Local IP chosen";
-		IP = IPlist->getIP();
+		// TheSuperHackers @bugfix ubuntu-touch 05/12/2026 No address is no reason to crash here: the
+		// socket error path below takes the player back to the main menu.
+		IP = IPlist ? IPlist->getIP() : 0;
 	}
 	else
 	{

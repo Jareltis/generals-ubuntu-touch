@@ -178,6 +178,7 @@ GameWindowManager::GameWindowManager()
 	m_modalHead = nullptr;			// top of windows in the modal stack
 	m_grabWindow = nullptr;			// window that grabbed the last down event
 	m_loneWindow = nullptr;		// Set if we just opened a combo box
+	m_drawLastWindow = nullptr;
 
 	m_cursorBitmap = nullptr;
 	m_captureFlags = 0;
@@ -825,6 +826,25 @@ WinInputReturnCode GameWindowManager::winProcessKey( UnsignedByte key,
 }
 
 //-------------------------------------------------------------------------------------------------
+/** Is the point inside a window that is showing? Screen coordinates, the whole rectangle of the
+	* window, whether or not the windows it sits in reach that far. */
+//-------------------------------------------------------------------------------------------------
+static Bool isPointInShownWindow( GameWindow *window, const ICoord2D *point )
+{
+	if( window == nullptr || point == nullptr )
+		return FALSE;
+	for( GameWindow *w = window; w; w = w->winGetParent() )
+	{
+		if( w->winIsHidden() )
+			return FALSE;
+	}
+	Int x = 0, y = 0, width = 0, height = 0;
+	window->winGetScreenPosition( &x, &y );
+	window->winGetSize( &width, &height );
+	return point->x >= x && point->x <= x + width && point->y >= y && point->y <= y + height;
+}
+
+//-------------------------------------------------------------------------------------------------
 /** Process a single mouse event through the window system */
 //-------------------------------------------------------------------------------------------------
 WinInputReturnCode GameWindowManager::winProcessMouseEvent( GameWindowMessage msg,
@@ -1002,7 +1022,18 @@ WinInputReturnCode GameWindowManager::winProcessMouseEvent( GameWindowMessage ms
 		else
 		{
 
-			if( m_modalHead && m_modalHead->window )
+			// An open drop-down list (the lone window) can hang out of the window it sits in, and the search
+			// below only goes into windows that contain the pointer: the rows outside could not be clicked,
+			// the click closed the list instead. An open list is on top of everything else, so it is asked
+			// first, unless a modal window that it is not part of has come up over it.
+			const Bool modalUp = m_modalHead && m_modalHead->window;
+			const Bool loneWindowFirst = m_loneWindow && isPointInShownWindow( m_loneWindow, mousePos )
+				&& ( !modalUp || m_modalHead->window == m_loneWindow || m_modalHead->window->winIsChild( m_loneWindow ) );
+			if( loneWindowFirst )
+			{
+				window = m_loneWindow->winPointInChild( mousePos->x, mousePos->y );
+			}
+			else if( m_modalHead && m_modalHead->window )
 			{
 				window = m_modalHead->window->winPointInChild( mousePos->x, mousePos->y );
 			}
@@ -1265,7 +1296,12 @@ Int GameWindowManager::drawWindow( GameWindow *window )
 			child = child->m_next;
 
 		for( ; child; child = child->m_prev )
-				drawWindow( child );
+		{
+			// the list of an open drop-down is drawn last, see winRepaint
+			if( child == m_drawLastWindow )
+				continue;
+			drawWindow( child );
+		}
 
 		//
 		// draw the border for the window AFTER the window contents AND the
@@ -1288,6 +1324,21 @@ Int GameWindowManager::drawWindow( GameWindow *window )
 void GameWindowManager::winRepaint()
 {
 	GameWindow *window, *next;
+
+	// TheSuperHackers @bugfix ubuntu-touch 06/12/2026 The list of an open drop-down hangs out of the
+	// block it sits in, and blocks drawn after that one covered its lower rows: in the options menu the
+	// last detail level, Custom, could not be seen (fonts scaled up for the screen make the rows taller
+	// than at 800x600). The list is drawn after everything else, as the open list is also the first
+	// window asked for input; not if a modal window that it is not part of has come up over it.
+	m_drawLastWindow = nullptr;
+	if( m_loneWindow && BitIsSet( m_loneWindow->winGetStyle(), GWS_COMBO_BOX ) && m_loneWindow->winGetUserData() )
+	{
+		GameWindow *list = ((ComboBoxData *)m_loneWindow->winGetUserData())->listBox;
+		const Bool modalUp = m_modalHead && m_modalHead->window;
+		if( list && list->winGetParent() == m_loneWindow
+				&& ( !modalUp || m_modalHead->window == m_loneWindow || m_modalHead->window->winIsChild( m_loneWindow ) ) )
+			m_drawLastWindow = list;
+	}
 
 	// draw below windows
 	for( window = m_windowTail; window; window = next )
@@ -1315,6 +1366,21 @@ void GameWindowManager::winRepaint()
 
 		if( BitIsSet( window->m_status, WIN_STATUS_ABOVE ) )
 			drawWindow( window );
+	}
+
+	// the open drop-down list, over everything (only if it and every window it sits in are shown)
+	if( m_drawLastWindow )
+	{
+		GameWindow *list = m_drawLastWindow;
+		m_drawLastWindow = nullptr;
+		Bool shown = TRUE;
+		for( GameWindow *w = list; w; w = w->winGetParent() )
+		{
+			if( w->winIsHidden() )
+				shown = FALSE;
+		}
+		if( shown )
+			drawWindow( list );
 	}
 
 	if(TheTransitionHandler)

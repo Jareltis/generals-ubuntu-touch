@@ -475,6 +475,7 @@ Mouse::Mouse()
 	m_dragToleranceMS = 0;
 	//m_tooltipString.clear();	// redundant
 	m_displayTooltip = FALSE;
+	m_tooltipHeld = FALSE;
 	m_tooltipDisplayString = nullptr;
   m_tooltipDelay = -1;  // default value
 	// initialize all the mouse io data
@@ -591,6 +592,7 @@ void Mouse::init()
 	onResolutionChanged();
 	m_tooltipString.clear();	// redundant
 	m_displayTooltip = FALSE;
+	m_tooltipHeld = FALSE;
 
 	// initialize all the mouse io data
 	memset( m_mouseEvents, 0, sizeof( m_mouseEvents ) );
@@ -727,7 +729,7 @@ void Mouse::createStreamMessages()
 		delay = 0;
 	}
 
-	if( now - m_stillTime >= delay )
+	if( now - m_stillTime >= delay && !m_tooltipHeld )
 	{
 		if (!m_displayTooltip)
 		{
@@ -749,6 +751,9 @@ void Mouse::createStreamMessages()
 		processMouseEvent(i);
 		if (m_currMouse.deltaPos.x || m_currMouse.deltaPos.y)
 			m_stillTime = now;
+		if( m_currMouse.leftEvent == GWM_LEFT_DOWN || m_currMouse.rightEvent == GWM_RIGHT_DOWN
+				|| m_currMouse.middleEvent == GWM_MIDDLE_DOWN )
+			m_tooltipHeld = FALSE;
 
 		// button messages
 		msg = nullptr;

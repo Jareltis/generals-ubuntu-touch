@@ -1,3 +1,6 @@
+> From the upstream project ([its README](docs/upstream/README.md)): its replay tests, unit tests and
+> benchmarks. For the phone port see [ubuntu-touch/README.md](ubuntu-touch/README.md).
+
 # Test Replays
 
 The GeneralsReplays folder contains replays and the required maps that are tested in CI to ensure that the game is retail compatible.

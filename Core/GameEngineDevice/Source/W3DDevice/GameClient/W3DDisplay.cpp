@@ -48,6 +48,7 @@ static void drawFramerateBar();
 #include "Common/FramePacer.h"
 #include "Common/ThingFactory.h"
 #include "Common/GlobalData.h"
+#include "WW3D2/PresentRotation.h"
 #include "Common/PerfTimer.h"
 #include "Common/FileSystem.h"
 #include "Common/LocalFileSystem.h"
@@ -572,6 +573,22 @@ struct OptionsResolution { int w; int h; };
 static int Build_Options_Resolution_List(OptionsResolution * out, int cap)
 {
 	extern SDL_Window *TheSDL3Window;
+	// TheSuperHackers @bugfix ubuntu-touch 05/12/2026 With a present transform (phones) the shell owns
+	// the window and the game renders at its logical size, so that is the only resolution on offer.
+	// A display mode switch there turned the landscape window portrait (see setDisplayMode).
+	if (TheSDL3Window != nullptr && GgcPresentRotation::Active() && cap > 0)
+	{
+		int w = 0;
+		int h = 0;
+		SDL_GetWindowSize(TheSDL3Window, &w, &h);
+		GgcPresentRotation::LogicalSize(w, h, w, h);
+		if (w > 0 && h > 0)
+		{
+			out[0].w = w;
+			out[0].h = h;
+			return 1;
+		}
+	}
 	int maxW = 1920;
 	int maxH = 1080;
 	if (TheSDL3Window != nullptr)
@@ -701,7 +718,24 @@ Bool W3DDisplay::setDisplayMode( UnsignedInt xres, UnsignedInt yres, UnsignedInt
 	extern SDL_Window *TheSDL3Window;
 	if (TheSDL3Window != nullptr)
 	{
-		if (windowed)
+		if (GgcPresentRotation::Active())
+		{
+			// TheSuperHackers @bugfix ubuntu-touch 05/12/2026 With a present transform (phones) the
+			// shell owns the window: never switch display modes or resize it, and keep rendering at
+			// the logical size of the window whatever resolution was asked for. Picking 800x600 in the
+			// options used to select the panel's native portrait mode and turn the picture sideways.
+			int w = 0;
+			int h = 0;
+			SDL_GetWindowSize(TheSDL3Window, &w, &h);
+			GgcPresentRotation::LogicalSize(w, h, w, h);
+			if (w > 0 && h > 0)
+			{
+				xres = static_cast<UnsignedInt>(w);
+				yres = static_cast<UnsignedInt>(h);
+			}
+			windowed = oldWindowed;
+		}
+		else if (windowed)
 		{
 			SDL_SetWindowFullscreen(TheSDL3Window, false);
 			SDL_SetWindowSize(TheSDL3Window, xres, yres);
@@ -1107,10 +1141,15 @@ void W3DDisplay::init()
 					SDL_SetWindowPosition(TheSDL3Window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 					SDL_SyncWindow(TheSDL3Window);
 				}
-				else
+				// TheSuperHackers @feature ubuntu-touch 05/12/2026 Fullscreen adopts the logical
+				// (possibly rotated or scaled) window size, see WW3D2/PresentRotation.h. With a present
+				// transform a window does too: the renderer draws at the logical size, and a display
+				// left at the window size put text and images of the UI in two different scales.
+				if (!TheGlobalData->m_windowed || GgcPresentRotation::Active())
 				{
 					int wPts = 0, hPts = 0;
 					SDL_GetWindowSize(TheSDL3Window, &wPts, &hPts);
+					GgcPresentRotation::LogicalSize(wPts, hPts, wPts, hPts);
 					if (wPts > 0 && hPts > 0)
 					{
 						setWidth(wPts);

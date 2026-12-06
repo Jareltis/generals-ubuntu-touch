@@ -76,6 +76,12 @@
 #include "Renderer.h"
 #include "WWMath/matrix4.h"
 
+// TheSuperHackers @refactor bobtista 11/04/2026 Route the
+// camera's view + projection matrices through the active render backend
+// instead of straight to DX8Wrapper, so the bgfx backend can capture
+// them. The dx8 backend forwards to DX8Wrapper unchanged.
+#include "WW3D2/Renderer.h"
+
 
 /***********************************************************************************************
  * CameraClass::CameraClass -- constructor                                                     *
@@ -133,7 +139,7 @@ CameraClass::CameraClass(const CameraClass & src) :
 	ZBufferMin(src.ZBufferMin),
 	ZBufferMax(src.ZBufferMax)
 {
-	// just being paraniod in case any parent class doesn't completely copy the entire state...
+	// just being paranoid in case any parent class doesn't completely copy the entire state...
 	FrustumValid = false;
 }
 
@@ -166,7 +172,7 @@ CameraClass & CameraClass::operator = (const CameraClass & that)
 		ProjectionTransform = that.ProjectionTransform;
 		CameraInvTransform = that.CameraInvTransform;
 
-		// just being paraniod in case any parent class doesn't completely copy the entire state...
+		// just being paranoid in case any parent class doesn't completely copy the entire state...
 		FrustumValid = false;
 	}
 
@@ -749,8 +755,8 @@ void CameraClass::Apply()
 
 	Matrix4x4 d3dprojection;
 	Get_D3D_Projection_Matrix(&d3dprojection);
-	Renderer::Set_Transform(RenderTransform_Projection,d3dprojection);
-	Renderer::Set_Transform(RenderTransform_View,CameraInvTransform);
+	Renderer::Set_Projection_Transform_With_Z_Bias(d3dprojection,ZNear,ZFar);
+	Renderer::Set_Transform(RB_TRANSFORM_VIEW,CameraInvTransform);
 }
 
 void CameraClass::Set_Clip_Planes(float znear,float zfar)

@@ -44,7 +44,13 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include <WWLib/always.h>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <stdio.h>
+#include <stdlib.h>
 #include "W3DDevice/GameClient/W3DAssetManager.h"
+#include "GgcRuntimeFlags.h"
 #include "WW3D2/proto.h"
 #include "WW3D2/rendobj.h"
 #include <WWMath/vector3.h>
@@ -54,10 +60,10 @@
 #include "WW3D2/meshmdl.h"
 #include "WW3D2/part_emt.h"
 #include "WW3D2/vertmaterial.h"
-#include "WW3D2/dx8wrapper.h"
 #include "WW3D2/texture.h"
 #include "WW3D2/surfaceclass.h"
 #include "WW3D2/textureloader.h"
+#include "WW3D2/ww3dcolor.h"
 #include "WW3D2/ww3dformat.h"
 #include "WW3D2/colorspace.h"
 #include <WWDebug/wwprofile.h>
@@ -67,7 +73,76 @@
 #include "WW3D2/render2dsentence.h"
 #include "Common/PerfTimer.h"
 #include "Common/GlobalData.h"
+#include "Common/GameCommon.h"
 
+namespace
+{
+static Bool W3DAssetDiagEnabled()
+{
+	static Int enabled = -1;
+	if (enabled == -1)
+	{
+		enabled = GgcFlags::Enabled(GgcFlag_W3dAssetDiag) ? 1 : 0;
+	}
+	return enabled != 0;
+}
+
+static FILE *W3DAssetDiagFile()
+{
+	static FILE *fp = nullptr;
+	if (fp == nullptr && W3DAssetDiagEnabled())
+	{
+		fp = fopen("ggc_w3d_asset_diag.txt", "wt");
+	}
+	return fp;
+}
+
+static SurfaceClass *Create_Texture_Mip_Surface(TextureClass *texture, unsigned int level)
+{
+	if (texture == nullptr) {
+		return nullptr;
+	}
+
+	const std::vector<TextureBaseClass::TextureMipSnapshot> &mips = texture->Get_CPU_Texture_Mips();
+	if (level < mips.size()) {
+		const TextureBaseClass::TextureMipSnapshot &mip = mips[level];
+		const unsigned bytes_per_pixel = Get_Bytes_Per_Pixel(mip.Format);
+		const unsigned row_size = mip.Width * bytes_per_pixel;
+		if (mip.Format != WW3D_FORMAT_UNKNOWN &&
+			mip.Width != 0 &&
+			mip.Height != 0 &&
+			bytes_per_pixel != 0 &&
+			mip.Pitch >= row_size &&
+			mip.Data.size() >= static_cast<size_t>(mip.Pitch) * mip.Height)
+		{
+			SurfaceClass *surface = NEW_REF(SurfaceClass, (mip.Width, mip.Height, mip.Format));
+			surface->Copy(mip.Data.data(), mip.Pitch);
+			return surface;
+		}
+	}
+
+#if !defined(GGC_RENDER_BACKEND_BGFX)
+	return texture->Get_Surface_Level(level);
+#else
+	return nullptr;
+#endif
+}
+
+static void W3DAssetDiagLog(const char *fmt, ...)
+{
+	FILE *fp = W3DAssetDiagFile();
+	if (fp == nullptr)
+	{
+		return;
+	}
+
+	va_list args;
+	va_start(args, fmt);
+	vfprintf(fp, fmt, args);
+	va_end(args);
+	fflush(fp);
+}
+}
 
 //---------------------------------------------------------------------
 // Constants
@@ -151,8 +226,35 @@ W3DAssetManager::~W3DAssetManager()
 }
 
 #ifdef DUMP_PERF_STATS
-__int64 Total_Get_Texture_Time=0;
+std::int64_t Total_Get_Texture_Time = 0;
 #endif
+
+TextureClass *	W3DAssetManager::Get_Texture
+	(
+		const char * filename,
+		MipCountType mip_level_count,
+		WW3DFormat texture_format,
+		bool allow_compression,
+		TextureBaseClass::TexAssetType type,
+		bool allow_reduction
+	)
+{
+	//Just call the base implementation after adjusting reduction to deal
+	//with our special types.
+
+	if (filename && *filename && _strnicmp(filename,"ZHC",3) == 0)
+		allow_reduction = false;	//don't allow reduction on our infantry textures.
+
+	return WW3DAssetManager::Get_Texture(	filename,
+		mip_level_count,
+		texture_format,
+		allow_compression,
+		type,
+		allow_reduction
+	);
+}
+
+#if 0	//this function is obsolete in latest C&C3 drop.  Use the one above.
 //---------------------------------------------------------------------
 TextureClass *W3DAssetManager::Get_Texture(
 	const char * filename,
@@ -162,7 +264,7 @@ TextureClass *W3DAssetManager::Get_Texture(
 )
 {
 	#ifdef DUMP_PERF_STATS
-	__int64 startTime64,endTime64;
+	std::int64_t startTime64, endTime64;
 	GetPrecisionTimer(&startTime64);
 	#endif
 
@@ -181,7 +283,7 @@ TextureClass *W3DAssetManager::Get_Texture(
 	}
 
 	StringClass lower_case_name(filename,true);
-	_strlwr(lower_case_name.Peek_Buffer());
+	_strlwr(lower_case_name.str());
 
 	/*
 	** See if the texture has already been loaded.
@@ -227,6 +329,8 @@ TextureClass *W3DAssetManager::Get_Texture(
 
 	return tex;
 }
+
+#endif
 
 //---------------------------------------------------------------------
 RenderObjClass * W3DAssetManager::Create_Render_Obj(const char* name)
@@ -643,7 +747,10 @@ TextureClass * W3DAssetManager::Recolor_Texture_One_Time(TextureClass *texture, 
 	psize=Get_Bytes_Per_Pixel(desc.Format);
 	DEBUG_ASSERTCRASH( psize == 2 || psize == 4, ("Can't Recolor Texture %s", name) );
 
-	oldsurf=texture->Get_Surface_Level();
+	oldsurf=Create_Texture_Mip_Surface(texture, 0);
+	if (oldsurf == nullptr) {
+		return nullptr;
+	}
 
 	newsurf=NEW_REF(SurfaceClass,(desc.Width,desc.Height,desc.Format));
 	newsurf->Copy(0,0,0,0,desc.Width,desc.Height,oldsurf);
@@ -675,7 +782,7 @@ TextureClass * W3DAssetManager::Recolor_Texture_One_Time(TextureClass *texture, 
 }
 
 #ifdef DUMP_PERF_STATS
-__int64 Total_Create_Render_Obj_Time=0;
+std::int64_t Total_Create_Render_Obj_Time = 0;
 #endif
 //---------------------------------------------------------------------
 /** Generals specific code to generate customized render objects for each team color
@@ -690,7 +797,7 @@ RenderObjClass * W3DAssetManager::Create_Render_Obj(
 )
 {
 	#ifdef DUMP_PERF_STATS
-	__int64 startTime64,endTime64;
+	std::int64_t startTime64, endTime64;
 	GetPrecisionTimer(&startTime64);
 	#endif
 
@@ -701,7 +808,9 @@ RenderObjClass * W3DAssetManager::Create_Render_Obj(
 	// base case, no scale or color
 	if (!reallyscale && !reallycolor && !reallytexture)
 	{
+		W3DAssetDiagLog("create-base-delegate name=%s scale=%g color=%08x texture=%d\n", name, scale, color, reallytexture ? 1 : 0);
 		RenderObjClass *robj=WW3DAssetManager::Create_Render_Obj(name);
+		W3DAssetDiagLog("create-base-result name=%s robj=%p\n", name, robj);
 	#ifdef DUMP_PERF_STATS
 		GetPrecisionTimer(&endTime64);
 		Total_Create_Render_Obj_Time += endTime64-startTime64;
@@ -739,6 +848,7 @@ RenderObjClass * W3DAssetManager::Create_Render_Obj(
 
 	// Try to find a prototype
 	PrototypeClass * proto = Find_Prototype(name);
+	W3DAssetDiagLog("create-custom-start name=%s scale=%g color=%08x protoBefore=%p\n", name, scale, color, proto);
 
 	Set_WW3D_Load_On_Demand(true); // Auto Load.
 	if (WW3D_Load_On_Demand && proto == nullptr)
@@ -755,13 +865,17 @@ RenderObjClass * W3DAssetManager::Create_Render_Obj(
 		}
 
 		// If we can't find it, try the parent directory
-		if ( Load_3D_Assets( filename ) == false )
+		bool loaded = Load_3D_Assets( filename );
+		W3DAssetDiagLog("create-custom-load name=%s filename=%s loaded=%d\n", name, filename, loaded ? 1 : 0);
+		if ( loaded == false )
 		{
 			StringClass	new_filename = StringClass("..\\") + filename;
-			Load_3D_Assets( new_filename );
+			bool parentLoaded = Load_3D_Assets(new_filename);
+			W3DAssetDiagLog("create-custom-load-parent name=%s filename=%s loaded=%d\n", name, new_filename.str(), parentLoaded ? 1 : 0);
 		}
 
 		proto = Find_Prototype(name);		// try again
+		W3DAssetDiagLog("create-custom-after-load name=%s protoAfter=%p\n", name, proto);
 	}
 
 	if (proto == nullptr)
@@ -779,6 +893,7 @@ RenderObjClass * W3DAssetManager::Create_Render_Obj(
 	}
 
 	rendobj = proto->Create();
+	W3DAssetDiagLog("create-custom-proto-create name=%s proto=%p robj=%p\n", name, proto, rendobj);
 
 	if (!rendobj)
 	{
@@ -789,7 +904,11 @@ RenderObjClass * W3DAssetManager::Create_Render_Obj(
 		return nullptr;
 	}
 
+	if (reallyscale)
+		rendobj->Scale(scale);	//this also makes it unique
+
 	Make_Unique(rendobj,reallyscale,reallycolor);
+
 	if (reallytexture)
 	{
 		TextureClass *oldTex = Get_Texture(oldTexture);
@@ -798,8 +917,6 @@ RenderObjClass * W3DAssetManager::Create_Render_Obj(
 		REF_PTR_RELEASE(newTex);
 		REF_PTR_RELEASE(oldTex);
 	}
-	if (reallyscale)
-		rendobj->Scale(scale);
 
 	if (reallycolor)
 		Recolor_Asset(rendobj,color);
@@ -936,7 +1053,7 @@ void W3DAssetManager::Recolor_Vertex_Material(VertexMaterialClass *vmat, const i
 }
 
 #ifdef DUMP_PERF_STATS
-__int64 Total_Load_3D_Assets=0;
+std::int64_t Total_Load_3D_Assets = 0;
 static Int Load_3D_Asset_Recursions=0;
 #endif
 //---------------------------------------------------------------------
@@ -945,7 +1062,7 @@ bool W3DAssetManager::Load_3D_Assets( const char * filename )
 #ifdef DUMP_PERF_STATS
 		Load_3D_Asset_Recursions++;
 
-		__int64 startTime64,endTime64;
+		std::int64_t startTime64, endTime64;
 		GetPrecisionTimer(&startTime64);
 #endif
 
@@ -968,7 +1085,9 @@ bool W3DAssetManager::Load_3D_Assets( const char * filename )
 		return TRUE;	//this file has already been loaded.
 	}
 
+	W3DAssetDiagLog("load-begin filename=%s\n", filename);
 	bool result = WW3DAssetManager::Load_3D_Assets(filename);
+	W3DAssetDiagLog("load-end filename=%s result=%d\n", filename, result ? 1 : 0);
 
 #if defined(RTS_DEBUG)
 	if (result && TheGlobalData->m_preloadReport)
@@ -996,7 +1115,7 @@ bool W3DAssetManager::Load_3D_Assets( const char * filename )
 }
 
 #ifdef DUMP_PERF_STATS
-__int64 Total_Get_HAnim_Time=0;
+std::int64_t Total_Get_HAnim_Time = 0;
 static Int HAnim_Recursions=0;
 #endif
 //---------------------------------------------------------------------
@@ -1005,7 +1124,7 @@ HAnimClass *	W3DAssetManager::Get_HAnim(const char * name)
 #ifdef DUMP_PERF_STATS
 	HAnim_Recursions++;
 
-	__int64 startTime64,endTime64;
+	std::int64_t startTime64, endTime64;
 	GetPrecisionTimer(&startTime64);
 #endif
 	WWPROFILE( "WW3DAssetManager::Get_HAnim" );
@@ -1102,7 +1221,8 @@ void W3DAssetManager::Make_Mesh_Unique(RenderObjClass *robj, Bool geometry, Bool
 		//mesh has some house color applied so make those components unique to mesh.
 
 		//Create unique data for this mesh
-		mesh->Make_Unique();
+		if (!geometry)	//scaling geometry automatically makes it unique so not needed here.
+			mesh->Make_Unique();
 
 		MeshModelClass * model = mesh->Get_Model();
 
@@ -1112,12 +1232,6 @@ void W3DAssetManager::Make_Mesh_Unique(RenderObjClass *robj, Bool geometry, Bool
 			for (i=0; i<material->Vertex_Material_Count(); i++)
 				material->Peek_Vertex_Material(i)->Make_Unique();
 			REF_PTR_RELEASE(material);
-		}
-
-		if (geometry)
-		{
-			// make geometry unique
-			model->Make_Geometry_Unique();
 		}
 
 		REF_PTR_RELEASE(model);
@@ -1356,13 +1470,14 @@ RenderObjClass * W3DAssetManager::Create_Render_Obj(const char * name,float scal
 		char filename [MAX_PATH];
 		char *mesh_name = ::strchr (name, '.');
 		if (mesh_name != nullptr) {
-			::lstrcpyn (filename, name, ((int)mesh_name) - ((int)name) + 1);
+			const std::ptrdiff_t mesh_name_length = mesh_name - name;
+			::lstrcpyn(filename, name, static_cast<int>(mesh_name_length) + 1);
 			if (isGranny)
 				::lstrcat (filename, ".gr2");
 			else
 				::lstrcat (filename, ".w3d");
 		} else {
-			sprintf( filename, "%s.w3d", name);
+			snprintf(filename, ARRAY_SIZE(filename), "%s.w3d", name);
 		}
 
 		// If we can't find it, try the parent directory
@@ -1411,7 +1526,7 @@ RenderObjClass * W3DAssetManager::Create_Render_Obj(const char * name,float scal
 	return w3dproto->Create();
 }
 
-TextureClass * W3DAssetManager::Get_Texture_With_HSV_Shift(const char * filename, const Vector3 &hsv_shift, MipCountType mip_level_count)
+TextureClass * W3DAssetManager::Get_Texture_With_HSV_Shift(const char * filename, const Vector3 &hsv_shift, TextureClass::MipCountType mip_level_count)
 {
 	WWPROFILE( "W3DAssetManager::Get_Texture with HSV shift" );
 
@@ -1488,11 +1603,11 @@ void W3DAssetManager::Recolor_Vertices(unsigned int *color, int count, const Vec
 
 	for (i=0; i<count; i++)
 	{
-		rgba=DX8Wrapper::Convert_Color(color[i]);
+		rgba=WW3DColor::From_ARGB(color[i]);
 		Vector3 rgb(rgba.X,rgba.Y,rgba.Z);
 		Recolor(rgb,hsv_shift);
 		rgba.Set(rgb.X,rgb.Y,rgb.Z,rgba.W);
-		color[i]=DX8Wrapper::Convert_Color_Clamp(rgba);
+		color[i]=WW3DColor::To_ARGB_Clamp(rgba);
 	}
 }
 
@@ -1517,7 +1632,7 @@ TextureClass * W3DAssetManager::Recolor_Texture_One_Time(TextureClass *texture, 
 
 	// make sure texture is loaded
 	if (!texture->Is_Initialized())
-		TextureLoader::Request_High_Priority_Loading(texture, (MipCountType)texture->Get_Mip_Level_Count());
+		TextureLoader::Request_High_Priority_Loading(texture, (TextureClass::MipCountType)texture->Get_Mip_Level_Count());
 
 	SurfaceClass::SurfaceDescription desc;
 	SurfaceClass *newsurf, *oldsurf, *smallsurf;
@@ -1525,7 +1640,10 @@ TextureClass * W3DAssetManager::Recolor_Texture_One_Time(TextureClass *texture, 
 
 	// if texture is monochrome and no value shifting
 	// return nullptr
-	smallsurf=texture->Get_Surface_Level((MipCountType)texture->Get_Mip_Level_Count()-1);
+	smallsurf=Create_Texture_Mip_Surface(texture, texture->Get_Mip_Level_Count() - 1);
+	if (smallsurf == nullptr) {
+		return nullptr;
+	}
 	if (hsv_shift.Z==0.0f && smallsurf->Is_Monochrome())
 	{
 		REF_PTR_RELEASE(smallsurf);
@@ -1533,12 +1651,15 @@ TextureClass * W3DAssetManager::Recolor_Texture_One_Time(TextureClass *texture, 
 	}
 	REF_PTR_RELEASE(smallsurf);
 
-	oldsurf=texture->Get_Surface_Level();
+	oldsurf=Create_Texture_Mip_Surface(texture, 0);
+	if (oldsurf == nullptr) {
+		return nullptr;
+	}
 
 	newsurf=NEW_REF(SurfaceClass,(desc.Width,desc.Height,desc.Format));
 	newsurf->Copy(0,0,0,0,desc.Width,desc.Height,oldsurf);
 	newsurf->Hue_Shift(hsv_shift);
-	TextureClass * newtex=NEW_REF(TextureClass,(newsurf,(MipCountType)texture->Get_Mip_Level_Count()));
+	TextureClass * newtex=NEW_REF(TextureClass,(newsurf,(TextureClass::MipCountType)texture->Get_Mip_Level_Count()));
 	newtex->Set_Mag_Filter(texture->Get_Mag_Filter());
 	newtex->Set_Min_Filter(texture->Get_Min_Filter());
 	newtex->Set_Mip_Mapping(texture->Get_Mip_Mapping());

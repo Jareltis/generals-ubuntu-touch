@@ -1,3 +1,6 @@
+> From the upstream project ([its README](../upstream/README.md)), for its builds on PCs. For the
+> phone port see [ubuntu-touch/README.md](../../ubuntu-touch/README.md).
+
 # Getting the Game Files
 
 GeneralsGameCode is the open-source game engine. To play, you also need the retail game data files (maps, models, textures, audio) from Command & Conquer: Generals and Zero Hour.

@@ -61,11 +61,20 @@ class FFmpegVideoStream : public VideoStream
 		SwsContext 		*m_swsContext = nullptr;///< SWSContext for scaling
 		FFmpegFile		*m_ffmpegFile;			///< The AVUI abstraction											///< Bink streaming handle;
 		Char			*m_memFile;				///< Pointer to memory resident file
-		UnsignedInt64	m_startTime = 0;		///< Time the stream started
+		UnsignedInt64	m_startTime = 0;		///< Time the stream started (monotonic clock, ms)
 		UnsignedByte *	m_audioBuffer = nullptr;///< Audio buffer for the stream
+		// TheSuperHackers @bugfix ubuntu-touch 06/12/2026 The movie clock and its sound start once the
+		// first picture is on the screen, see isFrameReady.
+		Bool			m_clockStarted = false;	///< The movie clock runs and the sound plays
+		Bool			m_firstFrameTaken = false;	///< The first picture went into the video buffer
+		Int				m_waitChecks = 0;		///< Clock checks since then, before the clock started
+		UnsignedInt64	m_lastCheckMs = 0;		///< Time of the previous clock check
+		UnsignedInt64	m_openedMs = 0;			///< Time the stream was opened
 
 		FFmpegVideoStream(FFmpegFile* file);																///< only BinkVideoPlayer can create these
 		virtual ~FFmpegVideoStream();
+
+		void startClock(UnsignedInt64 now);		///< Start the movie clock and the sound
 
 		static void onFrame(AVFrame *frame, int stream_idx, int stream_type, void *user_data);
 	public:

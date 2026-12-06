@@ -47,9 +47,12 @@
 #include "Common/GlobalData.h"
 #include "Common/MapObject.h"
 #include "Common/Registry.h"
+#include "GgcRuntimeFlags.h"
 #include "W3DDevice/GameClient/W3DFileSystem.h"
 
 #include <io.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 // DEFINES ////////////////////////////////////////////////////////////////////////////////////////
 
@@ -67,6 +70,44 @@ typedef enum
 	FILE_TYPE_TGA,
 	FILE_TYPE_DDS,
 } GameFileType;
+
+namespace
+{
+static Bool W3DFileDiagEnabled()
+{
+	static Int enabled = -1;
+	if (enabled == -1)
+	{
+		enabled = GgcFlags::Enabled(GgcFlag_W3dFileDiag) ? 1 : 0;
+	}
+	return enabled != 0;
+}
+
+static FILE *W3DFileDiagFile()
+{
+	static FILE *fp = nullptr;
+	if (fp == nullptr && W3DFileDiagEnabled())
+	{
+		fp = fopen("ggc_w3d_file_diag.txt", "wt");
+	}
+	return fp;
+}
+
+static void W3DFileDiagProbe(const char *stage, const char *requested, const char *path, Bool exists)
+{
+	FILE *fp = W3DFileDiagFile();
+	if (fp == nullptr)
+	{
+		return;
+	}
+	fprintf(fp, "%s requested=%s path=%s exists=%d\n",
+		stage ? stage : "<null>",
+		requested ? requested : "<null>",
+		path ? path : "<null>",
+		exists);
+	fflush(fp);
+}
+}
 
 //-------------------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------------------
@@ -140,7 +181,22 @@ static GameFileType getFileType( char const *filename )
 }
 
 //-------------------------------------------------------------------------------------------------
-/** Sets the file name, and finds the GDI asset if present. */
+/**
+	Sets the file name, and finds the GDI asset if present.
+
+
+	Well, that is the worst comment ever for the most important function there is.
+	Everything comes through this.  This builds the directory and tests for the file
+	in several different places.
+
+	First we look in Language subfolders so that our Perforce	build can handle files that have
+	been localized but were in Generals.
+
+	Then we do the normal TheFileSystem lookup.  In there it does LocalFile (Art/Textures) then it does
+	big files (which internally are also Art/Textures).
+
+	Finally we try UserData.
+*/
 //-------------------------------------------------------------------------------------------------
 char const * GameFileClass::Set_Name( char const *filename )
 {
@@ -153,28 +209,64 @@ char const * GameFileClass::Set_Name( char const *filename )
 
 	GameFileType fileType = getFileType(filename);
 
-	// all .w3d files are in W3D_DIR_PATH, all .tga files are in TGA_DIR_PATH
+	// We need to be able to grab w3d's from a localization dir, since Germany hates exploding people units.
 	if( fileType == FILE_TYPE_W3D )
 	{
-
-		static_assert(ARRAY_SIZE(m_filePath) >= ARRAY_SIZE(W3D_DIR_PATH), "Incorrect array size");
-		strcpy( m_filePath, W3D_DIR_PATH );
+		static const char *localizedPathFormat = "Data/%s/Art/W3D/";
+		sprintf(m_filePath,localizedPathFormat, GetRegistryLanguage().str());
 		strlcat(m_filePath, filename, ARRAY_SIZE(m_filePath));
 
 	}
+	// We need to be able to grab images from a localization dir, because Art has a fetish for baked-in text.  Munkee.
 	else if( isImageFileType(fileType) )
 	{
-
-		static_assert(ARRAY_SIZE(m_filePath) >= ARRAY_SIZE(TGA_DIR_PATH), "Incorrect array size");
-		strcpy( m_filePath, TGA_DIR_PATH );
+		static const char *localizedPathFormat = "Data/%s/Art/Textures/";
+		sprintf(m_filePath,localizedPathFormat, GetRegistryLanguage().str());
 		strlcat(m_filePath, filename, ARRAY_SIZE(m_filePath));
 
 	}
-	else
-		strlcpy(m_filePath, filename, ARRAY_SIZE(m_filePath));
 
 	// see if the file exists
 	m_fileExists = TheFileSystem->doesFileExist( m_filePath );
+	if (W3DFileDiagEnabled() && fileType == FILE_TYPE_W3D)
+	{
+		W3DFileDiagProbe("localized", filename, m_filePath, m_fileExists);
+	}
+
+
+
+	// Now try the main lookup of hitting local files and big files
+	if( m_fileExists == FALSE )
+	{
+		// all .w3d files are in W3D_DIR_PATH, all .tga files are in TGA_DIR_PATH
+		if( fileType == FILE_TYPE_W3D )
+		{
+
+			static_assert(ARRAY_SIZE(m_filePath) >= ARRAY_SIZE(W3D_DIR_PATH), "Incorrect array size");
+			strcpy( m_filePath, W3D_DIR_PATH );
+			strlcat(m_filePath, filename, ARRAY_SIZE(m_filePath));
+
+		}
+		else if( isImageFileType(fileType) )
+		{
+
+			static_assert(ARRAY_SIZE(m_filePath) >= ARRAY_SIZE(TGA_DIR_PATH), "Incorrect array size");
+			strcpy( m_filePath, TGA_DIR_PATH );
+			strlcat(m_filePath, filename, ARRAY_SIZE(m_filePath));
+
+		}
+		else
+			strlcpy(m_filePath, filename, ARRAY_SIZE(m_filePath));
+
+		// see if the file exists
+		m_fileExists = TheFileSystem->doesFileExist( m_filePath );
+		if (W3DFileDiagEnabled() && fileType == FILE_TYPE_W3D)
+		{
+			W3DFileDiagProbe("main", filename, m_filePath, m_fileExists);
+		}
+	}
+
+
 
 	// maintain legacy compatibility directories for now
 	#ifdef MAINTAIN_LEGACY_FILES
@@ -203,6 +295,8 @@ char const * GameFileClass::Set_Name( char const *filename )
 
 	}
 	#endif
+
+
 
 	// if file is still not found, try the test art folders
 	#ifdef LOAD_TEST_ASSETS
@@ -266,26 +360,17 @@ char const * GameFileClass::Set_Name( char const *filename )
 
 		// see if the file exists
 		m_fileExists = TheFileSystem->doesFileExist( m_filePath );
-
-	}
-
-	// We need to be able to grab images from a localization dir, because Art has a fetish for baked-in text.  Munkee.
-	if( m_fileExists == FALSE )
-	{
-		if( isImageFileType(fileType) )
+		if (W3DFileDiagEnabled() && fileType == FILE_TYPE_W3D)
 		{
-			static const char *localizedPathFormat = "Data/%s/Art/Textures/";
-			sprintf(m_filePath,localizedPathFormat, GetRegistryLanguage().str());
-			strlcat(m_filePath, filename, ARRAY_SIZE(m_filePath));
-
+			W3DFileDiagProbe("user", filename, m_filePath, m_fileExists);
 		}
 
-		// see if the file exists
-		m_fileExists = TheFileSystem->doesFileExist( m_filePath );
-
 	}
 
-
+	if (W3DFileDiagEnabled() && fileType == FILE_TYPE_W3D && m_fileExists == FALSE)
+	{
+		W3DFileDiagProbe("missing-final", filename, m_filePath, m_fileExists);
+	}
 
 	return m_filename;
 
@@ -459,7 +544,7 @@ void W3DFileSystem::reprioritizeTexturesBySize()
 // what we currently need:
 // Before: A(256kb) B(128kb) C(512kb)
 // After:  C(512kb) B(128kb) A(256kb)
-//
+// 
 // Catered to specific game archives only. This ensures that user created archives are not included
 // for the re-prioritization of textures.
 //-------------------------------------------------------------------------------------------------

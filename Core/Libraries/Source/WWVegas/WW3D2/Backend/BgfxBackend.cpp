@@ -53,17 +53,21 @@
 #include "WWMath/vector3.h"
 #include "WW3DDeviceInit.h"
 #include "WW3D2/ww3d.h"
+#include "WW3D2/PresentRotation.h"
 #include "ww3dformat.h"
 #include "WWDebug/wwdebug.h"
 #include "WWMath/wwmath.h"
 
 #include <cstdio>
 #include <cstdlib>
+
+#include "WW3D2/GgcStartupTrace.h"
 #include <cstring>
 #include <filesystem>
 #include <string>
 
 #include <unordered_map>
+#include <vector>
 
 #include "Lib/Profile.h"
 // TheSuperHackers @perf bobtista 24/06/2026 Lib/Profile.h pulls in Tracy.hpp (C++ API) but the bgfx profiler callbacks use the Tracy C API.
@@ -112,6 +116,7 @@ int DX8Wrapper_PreserveFPU = 0;
 // (cmake/bgfx.cmake) and end up in the target's binary dir.
 #if defined(GGC_BGFX_RENDERER_METAL)
 #include "vs_passthrough_metal.bin.h"
+#include "vs_present_rotate_metal.bin.h"
 #include "fs_passthrough_metal.bin.h"
 #include "vs_uber_metal.bin.h"
 #include "vs_uber_instanced_metal.bin.h"
@@ -141,6 +146,7 @@ int DX8Wrapper_PreserveFPU = 0;
 #define GGC_BGFX_SHADER(name) name##_metal
 #elif defined(GGC_BGFX_RENDERER_VULKAN)
 #include "vs_passthrough_spirv.bin.h"
+#include "vs_present_rotate_spirv.bin.h"
 #include "fs_passthrough_spirv.bin.h"
 #include "vs_uber_spirv.bin.h"
 #include "vs_uber_instanced_spirv.bin.h"
@@ -168,8 +174,40 @@ int DX8Wrapper_PreserveFPU = 0;
 #include "vs_smudge_spirv.bin.h"
 #include "fs_smudge_spirv.bin.h"
 #define GGC_BGFX_SHADER(name) name##_spirv
+#elif defined(GGC_BGFX_RENDERER_GLES)
+// TheSuperHackers @feature ubuntu-touch 05/12/2026 ESSL 3.00 shader set for the OpenGL ES renderer.
+#include "vs_passthrough_essl.bin.h"
+#include "vs_present_rotate_essl.bin.h"
+#include "fs_passthrough_essl.bin.h"
+#include "vs_uber_essl.bin.h"
+#include "vs_uber_instanced_essl.bin.h"
+#include "vs_trees_essl.bin.h"
+#include "fs_uber_essl.bin.h"
+#include "fs_uber_array_essl.bin.h"
+#include "fs_uber_frameconst_essl.bin.h"
+#include "vs_uber_array_essl.bin.h"
+#include "vs_shadow_volume_essl.bin.h"
+#include "fs_shadow_volume_essl.bin.h"
+#include "vs_shadow_apply_essl.bin.h"
+#include "fs_shadow_apply_essl.bin.h"
+#include "vs_scene_composite_essl.bin.h"
+#include "fs_scene_composite_essl.bin.h"
+#include "fs_bloom_bright_essl.bin.h"
+#include "fs_bloom_blur_essl.bin.h"
+#include "fs_ssao_essl.bin.h"
+#include "fs_copy_essl.bin.h"
+#include "vs_scene_depth_essl.bin.h"
+#include "vs_scene_depth_instanced_essl.bin.h"
+#include "fs_scene_depth_essl.bin.h"
+#include "vs_shadow_caster_essl.bin.h"
+#include "vs_shadow_caster_instanced_essl.bin.h"
+#include "fs_shadow_caster_essl.bin.h"
+#include "vs_smudge_essl.bin.h"
+#include "fs_smudge_essl.bin.h"
+#define GGC_BGFX_SHADER(name) name##_essl
 #else
 #include "vs_passthrough_dx11.bin.h"
+#include "vs_present_rotate_dx11.bin.h"
 #include "fs_passthrough_dx11.bin.h"
 
 // TheSuperHackers @refactor bobtista 12/04/2026 Uber shader pair.
@@ -209,7 +247,9 @@ int DX8Wrapper_PreserveFPU = 0;
 
 #include "Backend/BgfxBackendState.h"
 
-#ifdef RTS_ZEROHOUR
+// TheSuperHackers @build ubuntu-touch 05/12/2026 The render-settings bridges are provided by both games now
+// (ported to base Generals GlobalData), so declare them unconditionally.
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
 extern "C" void GGC_GetBgfxPostProcessParams(float * params);
 extern "C" void GGC_GetBgfxWipeParams(float * params);
 extern "C" void GGC_GetBgfxColorGradeParams(float * params);
@@ -460,7 +500,7 @@ struct BgfxDiagnosticFlags
 static BgfxDiagnosticFlags GetBgfxDiagnosticFlags()
 {
     BgfxDiagnosticFlags flags = { false, false, false };
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     int logStats = 0;
     int noSceneFramebuffer = 0;
     int noPostFx = 0;
@@ -1216,13 +1256,17 @@ public:
     bool cacheRead(uint64_t, void *, uint32_t) override { return false; }
     void cacheWrite(uint64_t, const void *, uint32_t) override {}
     void screenShot(const char * filePath, uint32_t width, uint32_t height, uint32_t pitch,
-                    bgfx::TextureFormat::Enum /*format*/, const void * data, uint32_t /*size*/,
+                    bgfx::TextureFormat::Enum format, const void * data, uint32_t /*size*/,
                     bool yflip) override
     {
         // bgfx delivers BGRA8 pixels asynchronously. The requested path's extension chooses the
         // format: .png is encoded with bimg (already linked for the bgfx backend) for the in-game
         // F12 screenshots; every other extension keeps the legacy uncompressed 32-bpp BMP used by
         // the offline capture tooling.
+        // TheSuperHackers @bugfix ubuntu-touch 06/12/2026 Where the OpenGL driver reads the screen
+        // back only as RGBA (OpenGL ES, Mesa), bgfx says so in the format: read the pixels in that
+        // order, or red and blue trade places in the picture (the gold menus came out blue).
+        const bool rgba = (format == bgfx::TextureFormat::RGBA8);
         if (filePath == nullptr || data == nullptr || width == 0 || height == 0)
         {
             return;
@@ -1241,7 +1285,7 @@ public:
             if (bx::open(&writer, filePath, false, &err))
             {
                 bimg::imageWritePng(&writer, width, height, pitch, data,
-                                    bimg::TextureFormat::BGRA8, yflip, &err);
+                                    rgba ? bimg::TextureFormat::RGBA8 : bimg::TextureFormat::BGRA8, yflip, &err);
                 bx::close(&writer);
                 WWDEBUG_SAY(("[BgfxBackend] screenShot wrote %ux%u PNG to %s", width, height, filePath));
             }
@@ -1293,9 +1337,26 @@ public:
         fwrite(fileHdr, 1, sizeof(fileHdr), f);
         fwrite(infoHdr, 1, sizeof(infoHdr), f);
         const uint8_t * src = static_cast<const uint8_t *>(data);
+        std::vector<uint8_t> row(rgba ? rowBytes : 0);
         for (uint32_t y = 0; y < height; ++y)
         {
-            fwrite(src + y * pitch, 1, rowBytes, f);
+            if (rgba)
+            {
+                // the BMP wants blue first
+                const uint8_t * in = src + y * pitch;
+                for (uint32_t x = 0; x < rowBytes; x += 4)
+                {
+                    row[x + 0] = in[x + 2];
+                    row[x + 1] = in[x + 1];
+                    row[x + 2] = in[x + 0];
+                    row[x + 3] = in[x + 3];
+                }
+                fwrite(row.data(), 1, rowBytes, f);
+            }
+            else
+            {
+                fwrite(src + y * pitch, 1, rowBytes, f);
+            }
         }
         fclose(f);
         WWDEBUG_SAY(("[BgfxBackend] screenShot wrote %ux%u to %s", width, height, filePath));
@@ -1431,11 +1492,17 @@ bgfx::RendererType::Enum GetConfiguredRendererType()
         {
             return bgfx::RendererType::OpenGL;
         }
+        if (std::strcmp(override_, "gles") == 0 || std::strcmp(override_, "opengles") == 0)
+        {
+            return bgfx::RendererType::OpenGLES;
+        }
     }
 #if defined(GGC_BGFX_RENDERER_METAL)
     return bgfx::RendererType::Metal;
 #elif defined(GGC_BGFX_RENDERER_VULKAN)
     return bgfx::RendererType::Vulkan;
+#elif defined(GGC_BGFX_RENDERER_GLES)
+    return bgfx::RendererType::OpenGLES;
 #else
     return bgfx::RendererType::Direct3D11;
 #endif
@@ -1523,6 +1590,27 @@ void *GetNativeDisplayHandle(void *window)
     (void)window;
 #endif
     return nullptr;
+}
+
+// TheSuperHackers @bugfix ubuntu-touch 05/12/2026 bgfx has to be told when nwh is a Wayland
+// wl_surface: its EGL backend then wraps it in a wl_egl_window before creating the surface.
+// Without it the raw wl_surface is handed to eglCreateWindowSurface as if it were an X11 window.
+bgfx::NativeWindowHandleType::Enum GetNativeWindowHandleType(void *window)
+{
+#if defined(SAGE_USE_SDL3) && defined(__linux__)
+    if (window != NULL)
+    {
+        SDL_PropertiesID props = SDL_GetWindowProperties(static_cast<SDL_Window *>(window));
+        if (SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0) == 0
+            && SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, NULL) != NULL)
+        {
+            return bgfx::NativeWindowHandleType::Wayland;
+        }
+    }
+#else
+    (void)window;
+#endif
+    return bgfx::NativeWindowHandleType::Default;
 }
 
 void BuildStandardVertexLayouts()
@@ -2186,6 +2274,9 @@ const bgfx::ViewId kBgfxPointShadowVizView = 24;
 // TheSuperHackers @feature bobtista 14/07/2026 Second perspective point-shadow map so a transient
 // second caster light (particle-cannon lightning flash) shadows alongside the primary.
 const bgfx::ViewId kBgfxPointShadow2View = 25;
+// TheSuperHackers @feature ubuntu-touch 05/12/2026 Final pass that rotates the landscape present
+// target into a portrait swapchain (only used while GGC_ROTATE is set). Must stay the last view.
+const bgfx::ViewId kBgfxPresentRotateView = 26;
 const uint8_t kBgfxSortedArraySamplerStage = 4;
 const uint8_t kBgfxSceneDepthSamplerStage = 6;
 const uint8_t kBgfxShadowMapSamplerStage = 7;
@@ -2459,7 +2550,7 @@ static void GetPostParams(float * params)
     params[1] = kPostSaturation;
     params[2] = kPostContrast;
     params[3] = kPostFxaaAmount;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     GGC_GetBgfxPostProcessParams(params);
     params[0] = WWMath::Clamp(params[0], 0.0f, 1.0f);
     params[1] = WWMath::Clamp(params[1], 0.0f, 2.0f);
@@ -2483,7 +2574,7 @@ static void GetWipeParams(float * params)
     params[1] = 0.0f;
     params[2] = 0.0f;
     params[3] = 0.0f;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     GGC_GetBgfxWipeParams(params);
 #endif
 }
@@ -2496,7 +2587,7 @@ static void GetColorGradeParams(float * params)
     params[1] = 1.0f;
     params[2] = 0.0f;
     params[3] = 0.0f;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     GGC_GetBgfxColorGradeParams(params);
 #endif
     static int forced = -1;
@@ -2518,7 +2609,7 @@ static void GetBloomParams(float * params)
     params[1] = kBloomDefaultThreshold;
     params[2] = 0.0f;
     params[3] = 0.0f;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     GGC_GetBgfxBloomParams(params);
 #endif
     static int forced = -1;
@@ -2545,7 +2636,7 @@ static void GetPostFx2Params(float * params)
     params[1] = 0.0f;
     params[2] = 0.0f;
     params[3] = 0.0f;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     GGC_GetBgfxPostFx2Params(params);
 #endif
     static int forcedVig = -1;
@@ -2585,7 +2676,7 @@ static void GetSSAOParams(float * params)
     params[1] = kSsaoDefaultIntensity;
     params[2] = kSsaoDefaultBias;
     params[3] = 0.0f;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     float bridge[4];
     GGC_GetBgfxSSAOParams(bridge);
     params[0] = bridge[1]; // radius
@@ -2599,7 +2690,7 @@ static void GetSoftParticleParams(float * params)
     params[1] = kSoftParticleDepthFadeScale;
     params[2] = 0.0f;
     params[3] = 0.0f;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     GGC_GetBgfxSoftParticleParams(params);
     params[0] = params[0] > 0.5f ? 1.0f : 0.0f;
     params[1] = WWMath::Clamp(params[1], 0.0f, 500.0f);
@@ -2618,7 +2709,7 @@ static int GetSceneMsaaSamples()
     {
         samples = std::atoi(env);
     }
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     if (samples <= 0)
     {
         samples = GGC_GetBgfxMsaaSamples();
@@ -2641,7 +2732,7 @@ static float GetSceneRenderScale()
     {
         scale = static_cast<float>(std::atof(env));
     }
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     else
     {
         scale = GGC_GetBgfxRenderScale();
@@ -2672,7 +2763,7 @@ static bool IsBgfxHdrEnabled()
     {
         return true;
     }
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     if (GGC_GetBgfxHdrEnabled() != 0)
     {
         return true;
@@ -2689,7 +2780,7 @@ static bool IsBgfxSSAOEnabled()
     {
         return true;
     }
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     float params[4];
     GGC_GetBgfxSSAOParams(params);
     if (params[0] > 0.5f)
@@ -2708,7 +2799,7 @@ static bool IsBgfxShadowMapEnabled()
     {
         return sm[0] != '0'; // GGC_BGFX_SHADOWMAP=0 forces OFF (diagnostic A/B)
     }
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     if (GGC_GetBgfxShadowMapEnabled() != 0)
     {
         return true;
@@ -3042,7 +3133,7 @@ static void SetupPointShadowView()
     g_draw.pointShadowLightValid = false;
 
     int featureEnabled = 0;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     featureEnabled = GGC_GetBgfxDynamicLightShadowsEnabled();
 #endif
     if (featureEnabled == 0 || !bgfx::isValid(g_device.pointShadowFB))
@@ -3057,7 +3148,7 @@ static void SetupPointShadowView()
     float lightStrength = 1.0f;
     int hasLight = 0;
     int isTrackingLight = 0;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     hasLight = GGC_GetBgfxPointShadowLight(posRange, diffuseBias, &lightStrength, &isTrackingLight);
 #endif
     g_draw.pointShadowLightTracking = (isTrackingLight != 0);
@@ -3165,7 +3256,7 @@ static void SetupPointShadowView2()
     g_draw.pointShadow2Params[0] = -1.0f;
 
     int featureEnabled = 0;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     featureEnabled = GGC_GetBgfxDynamicLightShadowsEnabled();
 #endif
     if (featureEnabled == 0 || !bgfx::isValid(g_device.pointShadow2FB))
@@ -3179,7 +3270,7 @@ static void SetupPointShadowView2()
     float diffuseBias[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     float lightStrength = 0.0f;
     int hasLight = 0;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     hasLight = GGC_GetBgfxPointShadowLight2(posRange, diffuseBias, &lightStrength);
 #endif
     // The map renders whenever a second caster light exists; lightStrength only controls the
@@ -3254,7 +3345,7 @@ static void SetupPointShadowView2()
 static void UpdateDramaLighting()
 {
     bool dramaEnabled = GgcFlags::Enabled(GgcFlag_PCannonEnhanced);
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     dramaEnabled = dramaEnabled || (GGC_GetPCannonEnhancedEnabled() != 0);
 #endif
     static const bool s_drama = dramaEnabled
@@ -3717,7 +3808,17 @@ static bool CreateSceneFramebuffer()
         // TheSuperHackers @feature bobtista 17/06/2026 4096 atlas (2048 per cascade tile) halves the
         // shadow texel size for crisp shadows when zoomed in; affordable now that the caster set is
         // kept tight (only casters whose shadow reaches the view). One 4096 R32F + D24S8 ~= 96MB.
-        const uint16_t shadowSize = 4096;
+        uint16_t shadowSize = 4096;
+        // TheSuperHackers @tweak ubuntu-touch 05/12/2026 GGC_SHADOW_MAP_SIZE (256..4096, power of two)
+        // shrinks the always-allocated sun shadow atlas on memory-constrained phones (~128MB at 4096).
+        if (const char * sizeEnv = std::getenv("GGC_SHADOW_MAP_SIZE"))
+        {
+            const int requested = std::atoi(sizeEnv);
+            if (requested >= 256 && requested <= 4096 && (requested & (requested - 1)) == 0)
+            {
+                shadowSize = static_cast<uint16_t>(requested);
+            }
+        }
         const uint64_t shadowColorFlags = BGFX_TEXTURE_RT
             | BGFX_SAMPLER_POINT
             | BGFX_SAMPLER_U_CLAMP
@@ -3844,6 +3945,211 @@ static bool CreateSceneFramebuffer()
     return true;
 }
 
+// TheSuperHackers @feature ubuntu-touch 05/12/2026 Present rotation (see WW3D2/PresentRotation.h).
+// When it is active, every view that used to target the swapchain renders into a landscape
+// "present" target of the logical window size instead, and kBgfxPresentRotateView draws that
+// target rotated into the portrait swapchain. g_device.swapWidth/swapHeight hold the logical size;
+// the physical swapchain size is kept here.
+struct PresentRotateState
+{
+    bgfx::FrameBufferHandle fb = BGFX_INVALID_HANDLE;
+    bgfx::TextureHandle color = BGFX_INVALID_HANDLE;
+    bgfx::ProgramHandle program = BGFX_INVALID_HANDLE;
+    bgfx::VertexLayout layout;
+    // The final-pass quad, one per rotation (0, 90, 270). Static buffers: the pass is the last thing
+    // submitted in a frame, and a frame that used up the transient vertex pool (the engine draws all
+    // dynamic geometry from it) must still reach the screen.
+    bgfx::VertexBufferHandle quad[3] = { BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE };
+    int targetW = 0;
+    int targetH = 0;
+    int physicalW = 0;
+    int physicalH = 0;
+};
+static PresentRotateState s_presentRotate;
+
+static inline bool PresentRotateActive()
+{
+    return GgcPresentRotation::Active();
+}
+
+// Framebuffer for views that draw to "the screen": the swapchain, or the rotation target.
+static inline bgfx::FrameBufferHandle PresentTarget()
+{
+    if (PresentRotateActive() && bgfx::isValid(s_presentRotate.fb))
+    {
+        return s_presentRotate.fb;
+    }
+    return BGFX_INVALID_HANDLE;
+}
+
+static inline int PhysicalSwapWidth()
+{
+    return (PresentRotateActive() && s_presentRotate.physicalW > 0) ? s_presentRotate.physicalW : LbSwapWidth();
+}
+
+static inline int PhysicalSwapHeight()
+{
+    return (PresentRotateActive() && s_presentRotate.physicalH > 0) ? s_presentRotate.physicalH : LbSwapHeight();
+}
+
+static void DestroyPresentRotateTarget()
+{
+    if (bgfx::isValid(s_presentRotate.fb))
+    {
+        bgfx::destroy(s_presentRotate.fb); // created with destroyTextures = true
+    }
+    s_presentRotate.fb = BGFX_INVALID_HANDLE;
+    s_presentRotate.color = BGFX_INVALID_HANDLE;
+    s_presentRotate.targetW = 0;
+    s_presentRotate.targetH = 0;
+}
+
+static void EnsurePresentRotateTarget(int logicalW, int logicalH)
+{
+    if (!PresentRotateActive() || logicalW <= 0 || logicalH <= 0)
+    {
+        return;
+    }
+    if (bgfx::isValid(s_presentRotate.fb) && s_presentRotate.targetW == logicalW && s_presentRotate.targetH == logicalH)
+    {
+        return;
+    }
+    DestroyPresentRotateTarget();
+    // BGRA8 like the swapchain where the driver can render to it; OpenGL ES only guarantees RGBA8.
+    const bgfx::Caps *caps = bgfx::getCaps();
+    const bool bgraTarget = caps != nullptr
+        && (caps->formats[bgfx::TextureFormat::BGRA8] & BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER) != 0;
+    bgfx::TextureHandle attachments[2];
+    attachments[0] = bgfx::createTexture2D(static_cast<uint16_t>(logicalW), static_cast<uint16_t>(logicalH), false, 1,
+        bgraTarget ? bgfx::TextureFormat::BGRA8 : bgfx::TextureFormat::RGBA8,
+        BGFX_TEXTURE_RT | BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
+    attachments[1] = bgfx::createTexture2D(static_cast<uint16_t>(logicalW), static_cast<uint16_t>(logicalH), false, 1,
+        bgfx::TextureFormat::D24S8, BGFX_TEXTURE_RT_WRITE_ONLY);
+    // Release bgfx does not validate handles: naming or binding an invalid framebuffer writes out of
+    // bounds. Creation fails when the renderer could not start (e.g. no usable GL), so check each step.
+    if (!bgfx::isValid(attachments[0]) || !bgfx::isValid(attachments[1]))
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            if (bgfx::isValid(attachments[i]))
+            {
+                bgfx::destroy(attachments[i]);
+            }
+        }
+        std::fprintf(stderr, "[ggc] present target %dx%d: texture creation failed, presenting directly.\n", logicalW, logicalH);
+        return;
+    }
+    s_presentRotate.fb = bgfx::createFrameBuffer(2, attachments, true);
+    if (!bgfx::isValid(s_presentRotate.fb))
+    {
+        bgfx::destroy(attachments[0]);
+        bgfx::destroy(attachments[1]);
+        s_presentRotate.fb = BGFX_INVALID_HANDLE;
+        std::fprintf(stderr, "[ggc] present target %dx%d: framebuffer creation failed, presenting directly.\n", logicalW, logicalH);
+        return;
+    }
+    s_presentRotate.color = attachments[0];
+    s_presentRotate.targetW = logicalW;
+    s_presentRotate.targetH = logicalH;
+    bgfx::setName(s_presentRotate.fb, "PresentRotate");
+    WWDEBUG_SAY(("[BgfxBackend] Present rotation %d: target %dx%d, swapchain %dx%d.",
+                 GgcPresentRotation::GetFor(PhysicalSwapWidth(), PhysicalSwapHeight()), logicalW, logicalH,
+                 PhysicalSwapWidth(), PhysicalSwapHeight()));
+}
+
+// Draw the present target (rotated and/or smaller than the window) into the swapchain. Texture
+// coordinates carry the rotation and the bottom-left render-target origin of GL/GLES; the stretch
+// to the full swapchain is bilinear.
+static void SubmitPresentRotate()
+{
+    if (!PresentRotateActive() || !bgfx::isValid(s_presentRotate.fb) || !bgfx::isValid(s_presentRotate.program)
+        || !bgfx::isValid(g_uniforms.sTex0))
+    {
+        return;
+    }
+    const int pw = PhysicalSwapWidth();
+    const int ph = PhysicalSwapHeight();
+    if (pw <= 0 || ph <= 0)
+    {
+        return;
+    }
+    // The shell may rotate the window at any time (GGC_ROTATE=auto): follow the current swapchain.
+    const int rotation = GgcPresentRotation::GetFor(pw, ph);
+    bgfx::VertexBufferHandle &quad = s_presentRotate.quad[(rotation == 90) ? 1 : (rotation == 270) ? 2 : 0];
+    if (!bgfx::isValid(quad))
+    {
+        struct RotateVertex { float x, y, z, u, v; };
+        RotateVertex verts[6];
+        const bool flipV = bgfx::getCaps()->originBottomLeft;
+        // fx, fy: corner of the physical window, normalized, top-left origin.
+        auto corner = [&](RotateVertex &out, float fx, float fy)
+        {
+            out.x = fx * 2.0f - 1.0f;
+            out.y = 1.0f - fy * 2.0f;
+            out.z = 0.0f;
+            float u = fx;
+            float v = fy;
+            if (rotation == 90)
+            {
+                u = 1.0f - fy;
+                v = fx;
+            }
+            else if (rotation == 270)
+            {
+                u = fy;
+                v = 1.0f - fx;
+            }
+            out.u = u;
+            out.v = flipV ? (1.0f - v) : v;
+        };
+        corner(verts[0], 0.0f, 0.0f);
+        corner(verts[1], 1.0f, 0.0f);
+        corner(verts[2], 0.0f, 1.0f);
+        corner(verts[3], 1.0f, 0.0f);
+        corner(verts[4], 1.0f, 1.0f);
+        corner(verts[5], 0.0f, 1.0f);
+        quad = bgfx::createVertexBuffer(bgfx::copy(verts, sizeof(verts)), s_presentRotate.layout);
+        if (!bgfx::isValid(quad))
+        {
+            return;
+        }
+    }
+
+    float identity[16];
+    IdentityMatrix(identity);
+    // The picture shift (on-screen keyboard, see PresentRotation.h) is given in logical pixels "up":
+    // that is up in clip space for an upright picture and sideways for a rotated one. The part of
+    // the window the picture leaves shows the clear colour.
+    float model[16];
+    IdentityMatrix(model);
+    const float shift = GgcPresentRotation::Shift();
+    if (shift > 0.0f && s_presentRotate.targetH > 0)
+    {
+        const float amount = 2.0f * shift / static_cast<float>(s_presentRotate.targetH);
+        if (rotation == 90)
+        {
+            model[12] = -amount;
+        }
+        else if (rotation == 270)
+        {
+            model[12] = amount;
+        }
+        else
+        {
+            model[13] = amount;
+        }
+    }
+    bgfx::setViewFrameBuffer(kBgfxPresentRotateView, BGFX_INVALID_HANDLE);
+    bgfx::setViewRect(kBgfxPresentRotateView, 0, 0, static_cast<uint16_t>(pw), static_cast<uint16_t>(ph));
+    bgfx::setViewTransform(kBgfxPresentRotateView, identity, identity);
+    bgfx::setViewClear(kBgfxPresentRotateView, BGFX_CLEAR_COLOR, 0x000000ff, 1.0f, 0);
+    bgfx::setTransform(model);
+    bgfx::setTexture(0, g_uniforms.sTex0, s_presentRotate.color, BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
+    bgfx::setVertexBuffer(0, quad);
+    bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+    bgfx::submit(kBgfxPresentRotateView, s_presentRotate.program);
+}
+
 static void ApplySceneFramebufferToViews()
 {
     const BgfxDiagnosticFlags diagnostics = GetBgfxDiagnosticFlags();
@@ -3852,14 +4158,14 @@ static void ApplySceneFramebufferToViews()
         && bgfx::isValid(g_device.sceneFB)
         && bgfx::isValid(g_device.sceneColor)
         && bgfx::isValid(g_device.sceneCompositeProgram);
-    bgfx::FrameBufferHandle sceneFB = BGFX_INVALID_HANDLE;
+    bgfx::FrameBufferHandle sceneFB = PresentTarget();
     if (useSceneFramebuffer)
     {
         sceneFB = g_device.sceneFB;
     }
     if (!useSceneFramebuffer)
     {
-        bgfx::setViewFrameBuffer(kBgfxSceneCompositeView, BGFX_INVALID_HANDLE);
+        bgfx::setViewFrameBuffer(kBgfxSceneCompositeView, PresentTarget());
     }
     bgfx::setViewFrameBuffer(kBgfxEngineView, sceneFB);
     bgfx::setViewFrameBuffer(kBgfxEngineSortView, sceneFB);
@@ -3876,9 +4182,9 @@ static void ApplySceneFramebufferToViews()
     bgfx::setViewFrameBuffer(kBgfxSsaoView, g_device.ssaoFB);
     bgfx::setViewFrameBuffer(kBgfxSsaoBlurHView, g_device.ssaoBlurFB);
     bgfx::setViewFrameBuffer(kBgfxSsaoBlurVView, g_device.ssaoFB);
-    bgfx::setViewFrameBuffer(kBgfxSceneCompositeView, BGFX_INVALID_HANDLE);
+    bgfx::setViewFrameBuffer(kBgfxSceneCompositeView, PresentTarget());
     bgfx::setViewFrameBuffer(kBgfxSceneDepthView, g_device.sceneReadableDepthFB);
-    bgfx::setViewFrameBuffer(kBgfxUIView, BGFX_INVALID_HANDLE);
+    bgfx::setViewFrameBuffer(kBgfxUIView, PresentTarget());
 }
 
 // TheSuperHackers @feature bobtista 15/06/2026 SSAO: compute an ambient-occlusion
@@ -4199,6 +4505,11 @@ void BgfxBackend::Initialize(void * hwnd, int /*width*/, int /*height*/)
     {
         g_device.height = 600;
     }
+    // TheSuperHackers @feature ubuntu-touch 05/12/2026 With present rotation the game renders at the
+    // logical (rotated) size; only the bgfx swapchain keeps the physical window size.
+    s_presentRotate.physicalW = g_device.width;
+    s_presentRotate.physicalH = g_device.height;
+    GgcPresentRotation::LogicalSize(s_presentRotate.physicalW, s_presentRotate.physicalH, g_device.width, g_device.height);
     // Letterbox starts off: swapchain == content, no offset. Begin_Scene reconciles this every frame.
     g_device.swapWidth = g_device.width;
     g_device.swapHeight = g_device.height;
@@ -4225,13 +4536,14 @@ void BgfxBackend::Initialize(void * hwnd, int /*width*/, int /*height*/)
     pd.context = nullptr;
     pd.backBuffer = nullptr;
     pd.backBufferDS = nullptr;
+    pd.type = GetNativeWindowHandleType(g_device.window);
     bgfx::setPlatformData(pd);
 
     bgfx::Init initArgs;
     initArgs.type = GetConfiguredRendererType();
     initArgs.callback = &g_bgfxCallback;
-    initArgs.resolution.width = static_cast<uint32_t>(g_device.width);
-    initArgs.resolution.height = static_cast<uint32_t>(g_device.height);
+    initArgs.resolution.width = static_cast<uint32_t>(PhysicalSwapWidth());
+    initArgs.resolution.height = static_cast<uint32_t>(PhysicalSwapHeight());
     initArgs.resolution.reset = BGFX_RESET_NONE;
     {
         int msaaLevel = 0;
@@ -4336,7 +4648,8 @@ void BgfxBackend::Initialize(void * hwnd, int /*width*/, int /*height*/)
                        0x000000ff,  // black
                        1.0f,
                        0);
-    bgfx::setViewFrameBuffer(kBgfxDebugView, BGFX_INVALID_HANDLE);
+    EnsurePresentRotateTarget(LbSwapWidth(), LbSwapHeight());
+    bgfx::setViewFrameBuffer(kBgfxDebugView, PresentTarget());
     // The debug view clears + covers the whole swapchain (the full window), so the letterbox bars
     // outside the content rect stay black.
     bgfx::setViewRect(kBgfxDebugView, 0, 0,
@@ -4542,6 +4855,14 @@ void BgfxBackend::Initialize(void * hwnd, int /*width*/, int /*height*/)
         GGC_BGFX_SHADER(fs_ssao), sizeof(GGC_BGFX_SHADER(fs_ssao)), "fs_ssao");
     g_device.copyProgram = CreateShaderProgram(
         GGC_BGFX_SHADER(vs_scene_composite), sizeof(GGC_BGFX_SHADER(vs_scene_composite)), "vs_scene_composite",
+        GGC_BGFX_SHADER(fs_copy), sizeof(GGC_BGFX_SHADER(fs_copy)), "fs_copy");
+    // TheSuperHackers @feature ubuntu-touch 05/12/2026 Present rotation pass (portrait phones).
+    s_presentRotate.layout.begin()
+        .add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::TexCoord0, 2, bgfx::AttribType::Float)
+        .end();
+    s_presentRotate.program = CreateShaderProgram(
+        GGC_BGFX_SHADER(vs_present_rotate), sizeof(GGC_BGFX_SHADER(vs_present_rotate)), "vs_present_rotate",
         GGC_BGFX_SHADER(fs_copy), sizeof(GGC_BGFX_SHADER(fs_copy)), "fs_copy");
     g_device.sceneDepthProgram = CreateShaderProgram(
         GGC_BGFX_SHADER(vs_scene_depth), sizeof(GGC_BGFX_SHADER(vs_scene_depth)), "vs_scene_depth",
@@ -4775,6 +5096,22 @@ void BgfxBackend::Initialize(void * hwnd, int /*width*/, int /*height*/)
     // TheSuperHackers @refactor bobtista 16/04/2026 Single-window build: there is
     // no secondary reference window to create or move here.
 
+    GgcStartupTrace::Log("renderer: bgfx ready (%s, %dx%d, render thread %s)",
+        bgfx::getRendererName(bgfx::getRendererType()), g_device.width, g_device.height,
+        BgfxUseRenderThread() ? "on" : "off");
+
+    // TheSuperHackers @performance ubuntu-touch 06/12/2026 Hand the renderer an empty frame right
+    // away. bgfx creates the shader programs queued above when it processes a frame, and compiling
+    // them all takes seconds on a phone. Without this that happened in the first frames of the intro
+    // movie (a long freeze right after the game window appeared); now the render thread compiles
+    // them while the game goes on loading its data. A frame nothing was drawn into is not shown,
+    // so the launch screen of the phone shell stays up meanwhile. GGC_BGFX_NO_WARMUP=1 turns it off.
+    const char * noWarmup = std::getenv("GGC_BGFX_NO_WARMUP");
+    if (noWarmup == nullptr || noWarmup[0] == '\0' || noWarmup[0] == '0')
+    {
+        bgfx::frame();
+        GgcStartupTrace::Log("renderer: warm-up frame handed over (shader programs compile now)");
+    }
 }
 
 template<typename H>
@@ -4816,6 +5153,12 @@ void BgfxBackend::Shutdown()
         DestroyBgfxHandle(g_device.bloomBlurProgram);
         DestroyBgfxHandle(g_device.ssaoProgram);
         DestroyBgfxHandle(g_device.copyProgram);
+        DestroyBgfxHandle(s_presentRotate.program);
+        for (bgfx::VertexBufferHandle &quad : s_presentRotate.quad)
+        {
+            DestroyBgfxHandle(quad);
+        }
+        DestroyPresentRotateTarget();
         DestroyBgfxHandle(g_device.sceneDepthProgram);
         DestroyBgfxHandle(g_device.shadowCasterProgram);
         DestroyBgfxHandle(g_device.smudgeProgram);
@@ -5367,7 +5710,7 @@ void BgfxBackend::Set_Swap_Interval(int swap)
     g_device.vsyncEnabled = enabled;
     if (g_device.initialized)
     {
-        bgfx::reset(LbSwapWidth(), LbSwapHeight(), ComputeBgfxResetFlags());
+        bgfx::reset(PhysicalSwapWidth(), PhysicalSwapHeight(), ComputeBgfxResetFlags());
     }
 }
 
@@ -5810,6 +6153,14 @@ void BgfxBackend::Begin_Scene()
         int sh = 0;
         if (GetBackendWindowSize(g_device.window, sw, sh))
         {
+            // TheSuperHackers @feature ubuntu-touch 05/12/2026 sw/sh become the logical (rotated) size;
+            // the physical window size only drives the swapchain. See PresentRotation.h.
+            const int physicalW = sw;
+            const int physicalH = sh;
+            GgcPresentRotation::LogicalSize(physicalW, physicalH, sw, sh);
+            const bool physicalChanged = (physicalW != s_presentRotate.physicalW || physicalH != s_presentRotate.physicalH);
+            s_presentRotate.physicalW = physicalW;
+            s_presentRotate.physicalH = physicalH;
             // TheSuperHackers @feature bobtista 08/06/2026 Reconcile the swapchain (= window) and the
             // content (= render) size every frame. Without a letterbox request they are equal; with
             // one the content is the centered aspect-fit box and the rest becomes black bars. The
@@ -5821,7 +6172,7 @@ void BgfxBackend::Begin_Scene()
             int oy = 0;
             bool active = false;
             ComputeLetterboxLayout(sw, sh, cw, ch, ox, oy, active);
-            const bool swapChanged = (sw != g_device.swapWidth || sh != g_device.swapHeight);
+            const bool swapChanged = (sw != g_device.swapWidth || sh != g_device.swapHeight) || physicalChanged;
             const bool contentChanged = (cw != g_device.width || ch != g_device.height);
             if (swapChanged || contentChanged || active != g_device.letterboxActive)
             {
@@ -5839,7 +6190,14 @@ void BgfxBackend::Begin_Scene()
                 g_device.presentOffsetX = ox;
                 g_device.presentOffsetY = oy;
                 g_device.letterboxActive = active;
-                bgfx::reset(sw, sh, ComputeBgfxResetFlags());
+                bgfx::reset(PhysicalSwapWidth(), PhysicalSwapHeight(), ComputeBgfxResetFlags());
+                if (PresentRotateActive())
+                {
+                    EnsurePresentRotateTarget(sw, sh);
+                    ApplySceneFramebufferToViews();
+                    bgfx::setViewFrameBuffer(kBgfxDebugView, PresentTarget());
+                }
+                (void)physicalChanged;
                 if (contentChanged)
                 {
                     CreateSceneFramebuffer();
@@ -6143,7 +6501,7 @@ void BgfxBackend::End_Scene(bool /*flip_frame*/)
     // suffixed file derived from the configured base path. Lets a developer
     // (or automated harness) pick whichever frame corresponds to the
     // gameplay state of interest, since early frames are loading screens.
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
     {
         int captureFrame = GGC_GetBgfxScreenshotFrame();
         if (captureFrame <= 0)
@@ -6227,7 +6585,24 @@ void BgfxBackend::End_Scene(bool /*flip_frame*/)
     if (TimingActive()) {
         g_timing.t2_pre_frame = QueryNow();
     }
-    bgfx::frame();
+    SubmitPresentRotate();
+    if (GgcStartupTrace::Enabled())
+    {
+        // the first frames and any long one during the first minute (GGC_STARTUP_TRACE)
+        static unsigned s_tracedFrames = 0;
+        const double before = GgcStartupTrace::Now();
+        bgfx::frame();
+        const double tookMs = (GgcStartupTrace::Now() - before) * 1000.0;
+        ++s_tracedFrames;
+        if (s_tracedFrames <= 8 || (s_tracedFrames <= 1800 && tookMs > 100.0))
+        {
+            GgcStartupTrace::Log("renderer: frame %u, bgfx::frame took %.0f ms", s_tracedFrames, tookMs);
+        }
+    }
+    else
+    {
+        bgfx::frame();
+    }
     // TheSuperHackers @perf bobtista 24/06/2026 Feed per-frame bgfx stats to
     // Tracy plots so CPU time, draw count, and GPU time share one timeline.
 #if defined(RTS_PROFILE_TRACY)
@@ -6280,7 +6655,7 @@ void BgfxBackend::End_Scene(bool /*flip_frame*/)
                     ? (g_timing.t3_post_frame - s_prev_t3) : 0;
                 s_prev_t3 = g_timing.t3_post_frame;
                 int logicFrame = -1;
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
                 logicFrame = GGC_GetCurrentLogicFrame();
 #endif
                 // TheSuperHackers @perf bobtista 03/06/2026 bgfx internal timers
@@ -9241,7 +9616,7 @@ static bool ForcePointFilterEnabled()
     {
         s_frame = g_stats.frameIndex;
         s_value = GgcFlags::Enabled(GgcFlag_BgfxPointFilter);
-#ifdef RTS_ZEROHOUR
+#if defined(RTS_ZEROHOUR) || defined(RTS_GENERALS)
         if (!s_value && GGC_GetBgfxPointFilter() != 0)
         {
             s_value = true;
@@ -9386,10 +9761,23 @@ static bool UniformFrequencySplitDisabled()
 struct FrameConstUniformGuard
 {
     uint32_t frameIndex = 0xffffffffu;
+    uint32_t epoch = 0;
     uint16_t viewId = 0xffffu;
     uint16_t sizeBytes = 0;
     uint8_t value[512]; // fits the packed material block (MU_COUNT vec4s) and the cascade matrices
 };
+
+// TheSuperHackers @bugfix ubuntu-touch 05/12/2026 A guard only knows the uploads that went through
+// it, for the view it was told. When a draw is discarded after its uploads (bgfx then hands the
+// uniform commands to the next submitted draw, in whatever view) or is submitted to another view
+// than the uploads were keyed to, every guard is out of step with playback. Bumping the epoch makes
+// them all upload again on their next use.
+static uint32_t s_frameConstGuardEpoch = 0;
+
+static void InvalidateFrameConstUniformGuards()
+{
+    ++s_frameConstGuardEpoch;
+}
 
 static bool ShouldUploadFrameConstUniform(FrameConstUniformGuard & guard,
                                           bgfx::ViewId view,
@@ -9401,6 +9789,7 @@ static bool ShouldUploadFrameConstUniform(FrameConstUniformGuard & guard,
         return true;
     }
     if (guard.frameIndex == g_stats.frameIndex
+        && guard.epoch == s_frameConstGuardEpoch
         && guard.viewId == static_cast<uint16_t>(view)
         && guard.sizeBytes == sizeBytes
         && std::memcmp(guard.value, data, sizeBytes) == 0)
@@ -9408,6 +9797,7 @@ static bool ShouldUploadFrameConstUniform(FrameConstUniformGuard & guard,
         return false;
     }
     guard.frameIndex = g_stats.frameIndex;
+    guard.epoch = s_frameConstGuardEpoch;
     guard.viewId = static_cast<uint16_t>(view);
     guard.sizeBytes = static_cast<uint16_t>(sizeBytes);
     std::memcpy(guard.value, data, sizeBytes);
@@ -13832,6 +14222,34 @@ void SubmitEngineDraw(unsigned short start_index,
         }
     }
 
+    // TheSuperHackers @bugfix ubuntu-touch 05/12/2026 Shadow volume side walls that are not going
+    // to be drawn (stencil shadows off, or the second pass of a two-sided volume) must leave here,
+    // before the guarded uniform uploads, not after them. A discarded draw keeps the uniform
+    // commands it issued: bgfx hands them to the next draw that is submitted, whatever view that
+    // is in. With stencil shadows off that next draw was the screen darkening quad in the UI view,
+    // so the engine view never saw the uploads the guards had booked for it, and every mesh that
+    // followed kept the texcoord selection of the shroud pass before the volumes: whole buildings
+    // and vehicles sampled one texel and came out flat white or black.
+    if (g_views.shadowVolumeActive && bgfx::isValid(g_device.shadowVolumeProgram))
+    {
+        const bool legacyStencil = LegacyStencilShadowsEnabled();
+        const bool twoSidedSecondPass = legacyStencil
+            && BgfxTwoSidedStencilVolumes()
+            && (g_draw.stencilPassOpBits == BGFX_STENCIL_OP_PASS_Z_DECR
+                || g_draw.stencilPassOpBits == BGFX_STENCIL_OP_PASS_Z_DECRSAT);
+        if (!legacyStencil || twoSidedSecondPass)
+        {
+            if (!legacyStencil)
+            {
+                LogBgfxStencilShadowEvent("side-wall-skip", "legacy-stencil-disabled",
+                                          polygon_count, vertex_count);
+            }
+            g_stats.skippedDraws++;
+            bgfx::discard(BGFX_DISCARD_ALL);
+            return;
+        }
+    }
+
     {
         uint64_t blendState = earlyState;
         g_draw.texcoordSelect2[3] = IsAnyAdditiveBlend(blendState)
@@ -13976,6 +14394,7 @@ void SubmitEngineDraw(unsigned short start_index,
         && IsRevealGridTexture(g_draw.sourceTextures[0]))
     {
         g_stats.skippedDraws++;
+        InvalidateFrameConstUniformGuards(); // uploads above go with whatever is submitted next
         bgfx::discard(BGFX_DISCARD_ALL);
         return;
     }
@@ -13985,6 +14404,7 @@ void SubmitEngineDraw(unsigned short start_index,
         LogBgfxRevealDraw("submit-engine", submitView,
                           polygon_count, vertex_count, state, "skip-missing");
         g_stats.skippedDraws++;
+        InvalidateFrameConstUniformGuards(); // uploads above go with whatever is submitted next
         bgfx::discard(BGFX_DISCARD_ALL);
         return;
     }
@@ -13998,6 +14418,7 @@ void SubmitEngineDraw(unsigned short start_index,
                     || g_draw.stencilPassOpBits == BGFX_STENCIL_OP_PASS_Z_DECRSAT))
             {
                 g_stats.skippedDraws++;
+                InvalidateFrameConstUniformGuards(); // not reached since the early-out above; kept safe
                 bgfx::discard(BGFX_DISCARD_ALL);
                 return;
             }
@@ -14035,7 +14456,14 @@ void SubmitEngineDraw(unsigned short start_index,
                 bgfx::setStencil(BuildCurrentStencilState());
             }
             BindShadowVolumeBiasUniform();
-            bgfx::submit(BgfxShadowVolumeSubmitView(), g_device.shadowVolumeProgram);
+            const bgfx::ViewId volumeView = BgfxShadowVolumeSubmitView();
+            bgfx::submit(volumeView, g_device.shadowVolumeProgram);
+            if (volumeView != submitView)
+            {
+                // The guarded uploads above were keyed to submitView, but their commands went
+                // with this draw into the shadow volume view.
+                InvalidateFrameConstUniformGuards();
+            }
             g_stats.shadowVolumeSubmits++;
             LogBgfxStencilShadowEvent("side-wall-submit", nullptr,
                                       polygon_count, vertex_count);
@@ -14044,6 +14472,7 @@ void SubmitEngineDraw(unsigned short start_index,
         LogBgfxStencilShadowEvent("side-wall-skip", "legacy-stencil-disabled",
                                   polygon_count, vertex_count);
         g_stats.skippedDraws++;
+        InvalidateFrameConstUniformGuards(); // not reached since the early-out above; kept safe
         bgfx::discard(BGFX_DISCARD_ALL);
         return;
     }

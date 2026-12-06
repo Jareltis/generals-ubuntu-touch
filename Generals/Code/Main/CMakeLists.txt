@@ -1,4 +1,8 @@
-add_executable(g_generals WIN32)
+if(WIN32)
+    add_executable(g_generals WIN32)
+else()
+    add_executable(g_generals)
+endif()
 
 # Use a binary name that doesn't conflict with original game.
 if("${CMAKE_SYSTEM}" MATCHES "Windows")
@@ -8,13 +12,27 @@ else()
 endif()
 
 target_link_libraries(g_generals PRIVATE
-    comctl32
     g_gameenginedevice
     gi_always
-    imm32
-    vfw32
-    winmm
 )
+
+if(WIN32)
+    target_link_libraries(g_generals PRIVATE
+        comctl32
+        imm32
+        vfw32
+        winmm
+    )
+endif()
+
+# TheSuperHackers @build ubuntu-touch 05/12/2026 SDL3 entry point for the base game, ported from the
+# Zero Hour SDL3/bgfx build (GeneralsMD/Code/Main). On Windows the GUI-subsystem exe keeps main().
+if(SAGE_USE_SDL3)
+    target_link_libraries(g_generals PRIVATE sdl3lib)
+    if(WIN32 AND MSVC)
+        target_link_options(g_generals PRIVATE "/ENTRY:mainCRTStartup")
+    endif()
+endif()
 
 # TODO Originally referred to build host and user, replace with git info perhaps?
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/GeneratedVersion.h
@@ -51,15 +69,22 @@ if(MSVC)
     target_link_options(g_generals PRIVATE "/NODEFAULTLIB:libci.lib")
 endif()
 
+# Bundled SDL3/OpenAL/FFmpeg live in libs/ beside the executable (same layout as Zero Hour).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_target_properties(g_generals PROPERTIES BUILD_RPATH "$ORIGIN/libs")
+endif()
+
 target_include_directories(g_generals PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_BINARY_DIR}
     ${CMAKE_BINARY_DIR}/Code/Libraries
 )
 
+# SDL3 is the entry point whenever SAGE_USE_SDL3 is set; WinMain is only for the classic Windows build.
 target_sources(g_generals PRIVATE
-    WinMain.cpp
-    WinMain.h
+    $<$<AND:$<BOOL:${WIN32}>,$<NOT:$<BOOL:${SAGE_USE_SDL3}>>>:WinMain.cpp>
+    $<$<AND:$<BOOL:${WIN32}>,$<NOT:$<BOOL:${SAGE_USE_SDL3}>>>:WinMain.h>
+    $<$<BOOL:${SAGE_USE_SDL3}>:SDL3Main.cpp>
 )
 
 # RC files are optional for MinGW builds
