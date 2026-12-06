@@ -7,6 +7,9 @@ Ubuntu Touch, with touch controls, the phone's on-screen keyboard and LAN play.
   (на русском: [ubuntu-touch/README.ru.md](ubuntu-touch/README.ru.md)).
 - **The package for the phone** is on the Releases page of this repository.
 - **No game data is included.** You need your own copy of the game, for example the Steam version.
+- **Zero Hour**, the expansion, is ported in its own repository,
+  [zero-hour-ubuntu-touch](https://github.com/Jareltis/zero-hour-ubuntu-touch), which is built on this
+  port.
 
 > Not affiliated with or endorsed by Electronic Arts. "Command & Conquer" is a trademark of
 > Electronic Arts Inc. This is a modified version of the program released by EA.

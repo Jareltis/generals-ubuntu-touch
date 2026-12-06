@@ -19,7 +19,8 @@ the Steam version); the port reads its data files.
 
 - Tested on a Xiaomi Redmi Note 8 Pro (Mali-G76 GPU) with Ubuntu Touch 24.04-1.6, with the game data
   of the Steam release (version 1.08, English).
-- Base game only, no Zero Hour.
+- Base game only. Zero Hour, the expansion, is ported in its own repository,
+  [zero-hour-ubuntu-touch](https://github.com/Jareltis/zero-hour-ubuntu-touch), built on this port.
 - Tested: menus, skirmish against the AI, saving and loading, LAN play (see below), switching apps
   and back. The campaign was not played through.
 - Performance at High detail and the default 67 % render scale: 29.8 frames per second on average
@@ -153,7 +154,8 @@ about 28-29 fps, 100 % about 20 fps (GPU-bound); 67 % is the default.
 
 ## Known limitations
 
-- Zero Hour: the engine builds, but the touch layer, rotation and render scale are not ported to it.
+- Zero Hour: in this repository its engine builds, but without the touch layer, rotation and render
+  scale; the full port is in [zero-hour-ubuntu-touch](https://github.com/Jareltis/zero-hour-ubuntu-touch).
 - No chat input during a match on a touchscreen.
 - The frame rate stays at the game's 30; more was not tried.
 - Compiled shaders are not cached between runs: every start spends about four seconds compiling
