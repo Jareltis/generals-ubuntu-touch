@@ -1,7 +1,7 @@
 {
     "name": "generals.ggc-port",
     "title": "Generals (port)",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "description": "Unofficial Ubuntu Touch port of the 2003 real-time strategy game Generals, built from the GPL source code released by Electronic Arts and the GeneralsGameCode community project. Contains no game data: copy the data of your own copy of the game to the phone. Not affiliated with or endorsed by Electronic Arts.",
     "framework": "ubuntu-touch-24.04-1.x",
     "architecture": "arm64",

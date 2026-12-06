@@ -62,7 +62,10 @@ the Steam version); the port reads its data files.
 - Fixes of the engine that also matter elsewhere, among them: models drawn without textures at High
   detail (bgfx renderer), drop-down list entries that could not be selected or were hidden behind
   other parts of a menu, movie sound starting before the picture, Linux fixes of the base game that
-  the fork only had for Zero Hour.
+  the fork only had for Zero Hour; since 0.1.1 also dark squares instead of smoke on OpenGL ES (the
+  renderer's texture arrays had no storage there) and a window that was partly see-through (the home
+  screen wallpaper showed through smoke, construction and decals, because the game left alpha below
+  1 in the window).
 
 ## Installing
 
@@ -83,11 +86,13 @@ the Steam version); the port reads its data files.
 
    ```sh
    gdbus call --system --dest com.lomiri.click --object-path /com/lomiri/click \
-     --method com.lomiri.click.Install "$HOME/Downloads/generals.ggc-port_0.1.0_arm64.click"
+     --method com.lomiri.click.Install "$HOME/Downloads/generals.ggc-port_0.1.1_arm64.click"
    ```
 
-   (with the file name of your package). To remove it: the same command with
-   `--method com.lomiri.click.Remove generals.ggc-port`. Both were tried on Ubuntu Touch 24.04-1.6.
+   (with the file name of your package). A newer package installs over an older one with the same
+   command; the game data and your settings stay. To remove it: the same command with
+   `--method com.lomiri.click.Remove generals.ggc-port`. Installing, updating and removing were tried
+   on Ubuntu Touch 24.04-1.6.
    The package uses the `unconfined` AppArmor template; running it confined was not tried yet.
 3. Start "Generals (port)" from the app drawer. The log of the last run is
    `~/.cache/generals.ggc-port.log`.
